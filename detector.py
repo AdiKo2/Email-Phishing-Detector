@@ -8,6 +8,8 @@ import stat
 import sys
 import ipaddress
 import difflib
+from dataclasses import dataclass, fields
+from typing import Optional
 
 
 # Minimal fallback so the script still works if the config file is
@@ -40,9 +42,51 @@ DEFAULT_KEYWORDS = {
 }
 
 DEFAULT_DETECTOR_DATA = {"domains": DEFAULT_CONFIG, "keywords": DEFAULT_KEYWORDS}
-
 URL_RE = re.compile(r"""(?:https?://|www\.)[^\s<>"')\]]+""", re.IGNORECASE)
 DOMAINISH_RE = re.compile(r"(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})", re.IGNORECASE)
+
+RECEIVER_RE = re.compile(r"^\s*To:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+SENDER_RE = re.compile(r"^\s*From:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+# Result tables. Each class is one table, each instance is one row.
+@dataclass
+class EmailRow:                 # table: emails
+    email_id: int               # primary key
+    file: str
+    sender: Optional[str]       # NULL when the text has no "From:" line
+    receiver: Optional[str]     # NULL when the text has no "To:" line
+    link_score: int             # highest single link score
+    keyword_score: int          # wording score, combo bonus included
+    total_score: int
+    verdict: str                # "SUSPICIOUS" or "OK"
+
+
+@dataclass
+class LinkRow:                  # table: links
+    link_id: int                # primary key
+    email_id: int               # foreign key -> emails.email_id
+    url: str
+    domain: str
+    status: str                 # TRUSTED / UNTRUSTED / SUSPICIOUS
+    score: int
+
+
+@dataclass
+class IndicatorRow:             # table: indicators
+    indicator_id: int           # primary key
+    email_id: int               # foreign key -> emails.email_id
+    link_id: Optional[int]      # foreign key -> links.link_id, NULL for wording
+    source: str                 # "link", "keyword" or "combo"
+    indicator: str              # e.g. "lookalike_domain", "credentials"
+    value: str                  # the link or phrase that triggered it
+    points: int
+
+
+@dataclass
+class ScanResult:
+    email: EmailRow
+    links: list[LinkRow]
+    indicators: list[IndicatorRow]
 
 def warn_if_writable_by_others(path: str) -> None:
     if os.stat(path).st_mode & stat.S_IWOTH:
@@ -192,67 +236,89 @@ def detect_phishy_keywords(text: str, keywords_config: dict) -> tuple[int, dict[
     return total_score, matched_by_category
 
 
-def analyze_file(file_path: str, domain_config: dict, keywords_config: dict) -> None:
+def extract_receiver(text: str) -> Optional[str]:
+    """Return the value of the first 'To:' line, or None if there is none."""
+    match = RECEIVER_RE.search(text)
+    return match.group(1) if match else None
+
+def extract_sender(text: str) -> Optional[str]:
+    """Return the value of the first 'From:' line, or None if there is none."""
+    match = SENDER_RE.search(text)
+    return match.group(1) if match else None
+
+
+def analyze_file(file_path: str, domain_config: dict, keywords_config: dict) -> Optional[ScanResult]:
     try:
         content = Path(file_path).read_text(encoding="utf-8")
     except FileNotFoundError:
-        print(f"Error: Could not find the file at '{file_path}'")
-        return
+        print(f"Error: Could not find the file at '{file_path}'", file=sys.stderr)
+        return None
+
+    email_id = 1                  # one email per run for now
+    trusted_domains = domain_config.get("trusted_domains", [])
+    weights = domain_config.get("weights", {})
+    suspicious_threshold = domain_config.get("suspicious_threshold", 3)
+    email_threshold = domain_config.get("email_threshold", 6)
+    link_rows: list[LinkRow] = []
+    indicator_rows: list[IndicatorRow] = []
+
+    def add_indicator(link_id, source, indicator, value, points):
+        indicator_rows.append(IndicatorRow(len(indicator_rows) + 1, email_id, link_id,
+                                           source, indicator, value, points))
 
     # 1. Link & domain check
-    trusted_domains = domain_config.get("trusted_domains", [])
-    suspicious_threshold = domain_config.get("suspicious_threshold", 3)
     links = extract_links(content)
-    max_link_score = 0
-    if not links:
-       print("No links found.")
-    else:
-       print(f"Found {len(links)} link(s):")
-       for link in links:
-           domain = extract_domain_from_link(link)
-           link_score, reasons = score_link(link, domain_config)
-           if is_trusted_domain(domain, trusted_domains):
-               status = "TRUSTED"
-           elif link_score >= suspicious_threshold:
-               status = "SUSPICIOUS"
-           else:
-               status = "UNTRUSTED"
-           max_link_score = max(max_link_score, link_score)
-           detail = f" ({', '.join(reasons)})" if reasons else ""
-           print(f"- {link} -> {domain} [{status}] score: {link_score}{detail}")
+    for link_id, link in enumerate(links, start=1):
+        domain = extract_domain_from_link(link)
+        link_score, reasons = score_link(link, domain_config)
+        if is_trusted_domain(domain, trusted_domains):
+            status = "TRUSTED"
+        elif link_score >= suspicious_threshold:
+            status = "SUSPICIOUS"
+        else:
+            status = "UNTRUSTED"
+        link_rows.append(LinkRow(link_id, email_id, link, domain, status, link_score))
+        for reason in reasons:
+            add_indicator(link_id, "link", reason, link, weights.get(reason, 0))
+    max_link_score = max((row.score for row in link_rows), default=0)
+
     # 2. Phishy keyword check
     keyword_score, matched_keywords = detect_phishy_keywords(content, keywords_config)
+    categories = keywords_config.get("categories", {})
+    for category, phrases in matched_keywords.items():
+        for phrase in phrases:
+            add_indicator(None, "keyword", category, phrase, categories[category].get("weight", 1))
 
     # Apply combo_bonus if credentials phrases appear alongside at least one link
-    combo_bonus = 0
     if links and "credentials" in matched_keywords:
         combo_bonus = keywords_config.get("combo_bonus", {}).get("credentials+link", 0)
-        keyword_score += combo_bonus
-
-    print()
-    if not matched_keywords:
-        print("No phishy keywords found.")
-    else:
-        print(f"Phishy keywords detected (score: {keyword_score}):")
-        for category, phrases in matched_keywords.items():
-            print(f"- {category}: {', '.join(phrases)}")
         if combo_bonus:
-            print(f"- combo bonus (credentials+link): +{combo_bonus}")
+            keyword_score += combo_bonus
+            add_indicator(None, "combo", "credentials+link", "", combo_bonus)
 
     # 3. Final score and verdict
-    email_threshold = domain_config.get("email_threshold", 6)
     total_score = max_link_score + keyword_score
+    suspicious = max_link_score >= suspicious_threshold or total_score >= email_threshold
+    email_row = EmailRow(email_id, file_path, extract_sender(content) , extract_receiver(content), max_link_score,
+                         keyword_score, total_score, "SUSPICIOUS" if suspicious else "OK")
 
+    return ScanResult(email_row, link_rows, indicator_rows)
+
+
+def print_table(name: str, row_type, rows: list) -> None:
+    """Print rows like an SQL client does: header, separator, one line per row."""
+    columns = [f.name for f in fields(row_type)]
+    cells = [["NULL" if getattr(r, c) is None else str(getattr(r, c)) for c in columns] for r in rows]
+    widths = [max([len(c)] + [len(row[i]) for row in cells]) for i, c in enumerate(columns)]
+    print(f"{name} ({len(rows)} row{'s' if len(rows) != 1 else ''})")
+    print(" | ".join(c.ljust(w) for c, w in zip(columns, widths)))
+    print("-+-".join("-" * w for w in widths))
+    for row in cells:
+        print(" | ".join(v.ljust(w) for v, w in zip(row, widths)))
     print()
-    print(f"Total score: {total_score} (highest link: {max_link_score}, wording: {keyword_score})")
-    if max_link_score >= suspicious_threshold or total_score >= email_threshold:
-        print(f"Verdict: SUSPICIOUS (threshold: {email_threshold})")
-    else:
-        print(f"Verdict: looks OK (threshold: {email_threshold})")
 
 
-
-def main() -> None:
+def main() -> ScanResult:
     parser = argparse.ArgumentParser(description="Scan a text file for links and phishing keywords.")
     parser.add_argument("file_path", help="Path to the text file to scan")
     parser.add_argument(
@@ -272,7 +338,12 @@ def main() -> None:
     domain_config = detector_data.get("domains", {})
     keywords_config = detector_data.get("keywords", {})
 
-    analyze_file(args.file_path, domain_config, keywords_config)
+    result = analyze_file(args.file_path, domain_config, keywords_config)
+
+    if result is None:
+        sys.exit(2)
+    #print_result(result)
+    return result
 
 if __name__ == "__main__":
     main()
