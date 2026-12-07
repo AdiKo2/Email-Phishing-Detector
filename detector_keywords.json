@@ -1,0 +1,11 @@
+{
+  "trusted_domains" : [
+    "google.com",
+    "facebook.com",
+    "youtube.com",
+    "linkedin.com",
+    "whatsapp.com",
+    "support.google.com",
+    "gmail.com"
+  ]
+}
