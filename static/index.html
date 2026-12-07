@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Email Phishing Detector</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif; margin: 2rem; color: #fff;
+      background: linear-gradient(90deg, rgba(241, 87, 63, 1) 1%, rgba(138, 26, 199, 1) 50%, rgba(37, 107, 234, 1) 100%) fixed;
+    }
+    table { border-collapse: collapse; margin: 0.5rem 0 1.5rem; font-size: 0.9rem; background: #fff; color: #222; }
+    th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: left; }
+    th { background: #f3f3f3; }
+    #error { color: #b00020; }
+    #error:not(:empty) { background: #fff; padding: 6px 10px; display: inline-block; }
+  </style>
+</head>
+<body>
+  <h1>Email Phishing Detector</h1>
+  <form id="form">
+    <input type="file" id="file" accept=".txt,.eml,text/plain" required>
+    <button type="submit">Analyze</button>
+  </form>
+  <p id="error"></p>
+  <div id="results"></div>
+
+  <script>
+    function renderTable(name, rows) {
+      const section = document.createElement("section");
+      const title = document.createElement("h2");
+      title.textContent = `${name} (${rows.length} row${rows.length === 1 ? "" : "s"})`;
+      section.appendChild(title);
+      if (!rows.length) return section;
+
+      const table = document.createElement("table");
+      const header = table.insertRow();
+      for (const column of Object.keys(rows[0])) {
+        const th = document.createElement("th");
+        th.textContent = column;
+        header.appendChild(th);
+      }
+      for (const row of rows) {
+        const tr = table.insertRow();
+        for (const value of Object.values(row)) {
+          const td = tr.insertCell();
+          td.textContent = value === null ? "NULL" : value;
+          if (value === null) td.className = "null";
+        }
+      }
+      section.appendChild(table);
+      return section;
+    }
+
+    document.getElementById("form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const error = document.getElementById("error");
+      const results = document.getElementById("results");
+      error.textContent = "";
+      results.replaceChildren();
+
+      const body = new FormData();
+      body.append("file", document.getElementById("file").files[0]);
+      const response = await fetch("/analyze", { method: "POST", body });
+      const data = await response.json();
+      if (!response.ok) {
+        error.textContent = data.detail || "Something went wrong.";
+        return;
+      }
+      results.append(
+        renderTable("emails", [data.email]),
+        renderTable("links", data.links),
+        renderTable("indicators", data.indicators),
+      );
+    });
+  </script>
+</body>
+</html>
