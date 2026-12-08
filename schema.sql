@@ -1,4 +1,4 @@
--- Schema from docs/data-model.md. Applied by db.init_schema() at app startup.
+-- Schema from docs/data-model.md. Applied by app.py at startup.
 
 CREATE TABLE IF NOT EXISTS scans (
     id               BIGSERIAL PRIMARY KEY,

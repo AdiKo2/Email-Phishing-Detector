@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import cli  # noqa: E402
+import detector  # noqa: E402
 from detector import analyze, never_seen  # noqa: E402
 
 SCAN_COLUMNS = [
@@ -91,7 +91,7 @@ class OutputShapeTest(unittest.TestCase):
     def test_cli_prints_json(self):
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(io.StringIO()):
-            code = cli.main([str(ROOT / "samples" / "phishing.eml")])
+            code = detector.main([str(ROOT / "samples" / "phishing.eml"), "--json"], b"test-key")
         self.assertEqual(code, 0)
         self.assertEqual(list(json.loads(out.getvalue())["scan"]), SCAN_COLUMNS)
 

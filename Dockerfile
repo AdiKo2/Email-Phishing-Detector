@@ -14,4 +14,6 @@ COPY . .
 USER app
 EXPOSE 8000
 
-CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+# Keep idle connections open longer than the load balancer does (60 s by default),
+# or it can reuse one just as the app closes it and answer 502.
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "65"]
