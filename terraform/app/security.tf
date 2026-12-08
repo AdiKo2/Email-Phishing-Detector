@@ -1,5 +1,5 @@
 # Who may talk to whom:
-#   internet --80--> alb-sg --8000--> app-sg --5432--> db-sg
+#   allowed IPs --80--> alb-sg --8000--> app-sg --5432--> db-sg
 # No SSH anywhere: shells go through SSM Session Manager.
 #
 # The groups have no inline rules. Each rule is its own resource, because the
@@ -23,10 +23,14 @@ resource "aws_security_group" "app" {
 
 # --- Load balancer -----------------------------------------------------------
 
+# Only the addresses in allowed_cidrs reach the site: the app has no login,
+# and GET /scans shows recent senders and subjects.
 resource "aws_vpc_security_group_ingress_rule" "alb_http" {
+  for_each = toset(var.allowed_cidrs)
+
   security_group_id = aws_security_group.alb.id
-  description       = "HTTP from anywhere"
-  cidr_ipv4         = "0.0.0.0/0"
+  description       = "HTTP from an allowed address"
+  cidr_ipv4         = each.value
   ip_protocol       = "tcp"
   from_port         = 80
   to_port           = 80

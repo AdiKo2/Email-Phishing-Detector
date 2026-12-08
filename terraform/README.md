@@ -45,7 +45,15 @@ terraform -chdir=terraform/foundation init
 terraform -chdir=terraform/foundation apply
 ```
 
-Then the app (about 3-5 minutes, mostly the load balancer):
+Then the app (about 3-5 minutes, mostly the load balancer). First say who may
+open the site: copy `terraform/app/terraform.tfvars.example` to
+`terraform/app/terraform.tfvars` and put your IP in `allowed_cidrs`. Nobody
+else can connect. If your IP changes (another network), update it and apply again.
+
+```bash
+curl https://checkip.amazonaws.com
+```
+
 
 ```bash
 terraform -chdir=terraform/app init

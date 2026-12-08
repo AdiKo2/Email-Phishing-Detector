@@ -1,2 +1,8 @@
-# Optional. Copy to terraform.tfvars (gitignored).
+# Copy to terraform.tfvars (gitignored).
+
+# Required: who may open the site. Your IP: curl https://checkip.amazonaws.com
+# Add another /32 to let someone else in (an interviewer), then apply.
+allowed_cidrs = ["203.0.113.7/32"]
+
+# Optional: where alarm emails go.
 # alarm_email = "you@example.com"
