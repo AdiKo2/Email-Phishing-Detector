@@ -21,6 +21,7 @@ from typing import Callable, Optional
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from python_multipart.multipart import parse_options_header
@@ -412,6 +413,13 @@ def handle_database_error(request: Request, exc: psycopg.Error) -> JSONResponse:
     if isinstance(exc, psycopg.OperationalError) and not too_big:
         return JSONResponse({"detail": "The database is unavailable."}, status_code=503)
     return JSONResponse({"detail": "The database rejected the request."}, status_code=500)
+
+
+@app.exception_handler(RequestValidationError)
+def handle_invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # FastAPI's default answer echoes what was sent, which is email content. Some
+    # values cannot even be encoded, and that crash is then logged with them.
+    return JSONResponse({"detail": "Send the email as a file in the 'file' field."}, status_code=422)
 
 
 def read_email_text(upload: UploadFile) -> str:

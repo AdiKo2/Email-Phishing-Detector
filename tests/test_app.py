@@ -273,7 +273,22 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.saved, [])
 
     def test_missing_file_field_gets_422(self):
-        self.assertEqual(self.request("POST", "/analyze")[0], 422)
+        status, raw = self.request("POST", "/analyze")
+        self.assertEqual(status, 422)
+        self.assertIsInstance(json.loads(raw)["detail"], str)
+
+    def test_invalid_request_is_not_echoed_or_logged(self):
+        # A text field instead of a file. With utf-7 it decodes to a lone surrogate,
+        # which cannot be written back out.
+        for charset, value in (("utf-8", "secretword"), ("utf-7", "+2AA-secretword")):
+            with self.subTest(charset):
+                body = (f'--B\r\nContent-Disposition: form-data; name="file"\r\n\r\n'
+                        f"{value}\r\n--B--\r\n").encode()
+                content_type = f"multipart/form-data; boundary=B; charset={charset}"
+                status, raw = self.request("POST", "/analyze", body, {"Content-Type": content_type})
+                self.assertEqual(status, 422, raw)
+                self.assertNotIn(b"secretword", raw)
+        self.assertNotIn("secretword", "\n".join(self.logs.lines))
 
     def test_a_file_one_byte_over_the_limit_gets_413(self):
         status, body = self.upload(b"a" * (app.MAX_FILE_BYTES + 1))
