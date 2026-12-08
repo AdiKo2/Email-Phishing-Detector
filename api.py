@@ -4,10 +4,11 @@ from pathlib import Path
 import threading
 import webbrowser
 
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
 import uvicorn
 
+import config
 import db
 from detector import DEFAULT_DETECTOR_DATA, ScanResult, analyze_text, load_json_file
 
@@ -16,7 +17,8 @@ logger = logging.getLogger("uvicorn.error")
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app: FastAPI):
+    app.state.hmac_key = config.get_hmac_key()  # fail startup loudly if unavailable
     db.init_schema()
     yield
 
@@ -26,7 +28,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 detector_data = load_json_file(
     path_arg=None,
-    env_var="DETECTOR_KEYWORDS_FILE",
+    env_path=config.get_keywords_file(),
     filename="detector_keywords.json",
     default=DEFAULT_DETECTOR_DATA,
     label="detector keywords",
@@ -51,7 +53,8 @@ def recent_scans() -> list[dict]:
 
 
 @app.post("/analyze", response_model=ScanResult)
-async def analyze_upload(file: UploadFile) -> ScanResult:
+async def analyze_upload(file: UploadFile, request: Request) -> ScanResult:
+    hmac_key = request.app.state.hmac_key
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -66,12 +69,13 @@ async def analyze_upload(file: UploadFile) -> ScanResult:
 
     # Analyzed in memory: the raw email must not be written to disk.
     # Cheap pre-parse of the sender domain so reputation can be read before analysis.
-    sender_domain = analyze_text(content, {}, {}).scan.sender_domain
+    sender_domain = analyze_text(content, {}, {}, hmac_key).scan.sender_domain
     reputation = db.get_sender_reputation(sender_domain)
     result = analyze_text(
         content,
         detector_data.get("domains", {}),
         detector_data.get("keywords", {}),
+        hmac_key,
         reputation=reputation,
         history_checked=True,
     )

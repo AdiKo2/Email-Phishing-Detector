@@ -1,10 +1,14 @@
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 from typing import Optional
 
 from detector import DEFAULT_DETECTOR_DATA, analyze_file, load_json_file
+
+# Fixed key for local CLI scans when RECIPIENT_HMAC_KEY is not set. DEV ONLY: never used by the API.
+DEV_ONLY_HMAC_KEY = b"dev-only-insecure-recipient-hmac-key"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,7 +29,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     detector_data = load_json_file(
         path_arg=args.config,
-        env_var="DETECTOR_KEYWORDS_FILE",
+        env_path=os.getenv("DETECTOR_KEYWORDS_FILE"),
         filename="detector_keywords.json",
         default=DEFAULT_DETECTOR_DATA,
         label="detector keywords",
@@ -36,6 +40,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.file_path,
             detector_data.get("domains", {}),
             detector_data.get("keywords", {}),
+            os.getenv("RECIPIENT_HMAC_KEY") or DEV_ONLY_HMAC_KEY,
         )
     except (UnicodeDecodeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

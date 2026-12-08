@@ -1,5 +1,4 @@
 """All database access. detector.py stays pure and never imports this module."""
-import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Optional
@@ -7,20 +6,37 @@ from typing import Optional
 import psycopg
 from psycopg.rows import dict_row
 
+import config
 from detector import ScanIndicatorRow, ScanResult, SenderReputationRow
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 
-def connect() -> psycopg.Connection:
+def _connect_once() -> psycopg.Connection:
+    host, port, dbname = config.get_db_settings()
+    user, password = config.get_db_credentials()
     return psycopg.connect(
-        host=os.getenv("DB_HOST", "localhost"),
-        port=os.getenv("DB_PORT", "5432"),
-        dbname=os.getenv("DB_NAME", "phishing"),
-        user=os.getenv("DB_USER", "phishing"),
-        password=os.getenv("DB_PASSWORD", ""),
+        host=host, port=port, dbname=dbname, user=user, password=password,
         row_factory=dict_row,
     )
+
+
+def _is_auth_failure(exc: psycopg.OperationalError) -> bool:
+    # SQLSTATE 28P01 = invalid_password; 28000 = invalid_authorization_specification.
+    # Connection-time errors carry no sqlstate, so also match the server message.
+    state = getattr(exc, "sqlstate", None)
+    return state in ("28P01", "28000") or "password authentication failed" in str(exc).lower()
+
+
+def connect() -> psycopg.Connection:
+    try:
+        return _connect_once()
+    except psycopg.OperationalError as exc:
+        if not _is_auth_failure(exc):
+            raise
+        # The managed DB password may have rotated: re-fetch once and retry once.
+        config.refresh_db_credentials()
+        return _connect_once()
 
 
 def init_schema() -> None:

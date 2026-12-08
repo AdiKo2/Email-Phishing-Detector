@@ -26,7 +26,7 @@ SAMPLE = (ROOT / "samples" / "phishing.eml").read_text(encoding="utf-8")
 
 
 def scan(text):
-    return asdict(analyze_text(text, DEFAULT_CONFIG, DEFAULT_KEYWORDS))
+    return asdict(analyze_text(text, DEFAULT_CONFIG, DEFAULT_KEYWORDS, b"test-key"))
 
 
 class OutputShapeTest(unittest.TestCase):

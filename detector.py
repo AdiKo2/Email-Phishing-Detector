@@ -17,7 +17,7 @@ from email import message_from_string
 from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import getaddresses, parsedate_to_datetime
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 
 # Minimal fallback so the script still works if the config file is
@@ -61,10 +61,7 @@ RECIPIENT_LINE_RE = re.compile(
 
 # Placeholders until the app runs on AWS. The instance ID will come from IMDSv2;
 # the real ids are assigned by the DB (api.py/db.py replace the placeholder ids).
-# HMAC key: RECIPIENT_HMAC_KEY env var (in AWS, injected from SSM Parameter Store).
-# The fallback is a fixed DEV-ONLY value so local runs work; never rely on it in production.
-DEV_ONLY_HMAC_KEY = b"dev-only-insecure-recipient-hmac-key"
-RECIPIENT_HMAC_KEY = os.getenv("RECIPIENT_HMAC_KEY", "").encode("utf-8") or DEV_ONLY_HMAC_KEY
+# The HMAC key is supplied by the caller (see analyze_text); this module never reads secrets.
 PLACEHOLDER_INSTANCE_ID = "i-0000000000000000"
 PLACEHOLDER_ID = 1
 
@@ -123,10 +120,10 @@ def warn_if_writable_by_others(path: str) -> None:
     if os.stat(path).st_mode & stat.S_IWOTH:
         print(f"warning: {path} is writable by others", file=sys.stderr)
 
-def load_json_file(path_arg, env_var, filename, default, label):
-    """Return the first readable JSON file among: option, env var, file next to script."""
+def load_json_file(path_arg, env_path, filename, default, label):
+    """Return the first readable JSON file among: option, env_path (resolved by the caller), file next to script."""
     fallback = str(Path(__file__).resolve().with_name(filename))
-    for path in filter(None, (path_arg, os.getenv(env_var), fallback)):
+    for path in filter(None, (path_arg, env_path, fallback)):
         if not os.path.isfile(path):
             if path != fallback:
                 print(f"warning: {label} file {path} not found; trying next location", file=sys.stderr)
@@ -328,6 +325,7 @@ def severity_for(points: int) -> Severity:
 
 
 def analyze_text(content: str, domain_config: dict, keywords_config: dict,
+                 hmac_key: Union[bytes, str],
                  source: Source = "upload",
                  reputation: Optional[SenderReputationRow] = None,
                  history_checked: bool = False) -> ScanResult:
@@ -407,9 +405,10 @@ def analyze_text(content: str, domain_config: dict, keywords_config: dict,
     reply_to = first_address(message, "Reply-To")
     recipient = first_address(message, "To")
     recipient_domain = recipient_hash = None
+    key = hmac_key.encode("utf-8") if isinstance(hmac_key, str) else hmac_key
     if recipient:
         recipient_domain = recipient.rpartition("@")[2]
-        recipient_hash = hmac.new(RECIPIENT_HMAC_KEY, recipient.encode("utf-8", "replace"),
+        recipient_hash = hmac.new(key, recipient.encode("utf-8", "replace"),
                                   hashlib.sha256).hexdigest()
 
     scan = ScanRow(
@@ -441,13 +440,14 @@ def analyze_text(content: str, domain_config: dict, keywords_config: dict,
     return ScanResult(scan, indicators, new_reputation)
 
 
-def analyze_file(file_path: str, domain_config: dict, keywords_config: dict) -> Optional[ScanResult]:
+def analyze_file(file_path: str, domain_config: dict, keywords_config: dict,
+                 hmac_key: Union[bytes, str]) -> Optional[ScanResult]:
     try:
         content = Path(file_path).read_text(encoding="utf-8")
     except FileNotFoundError:
         print(f"Error: Could not find the file at '{file_path}'", file=sys.stderr)
         return None
-    return analyze_text(content, domain_config, keywords_config)
+    return analyze_text(content, domain_config, keywords_config, hmac_key)
 
 
 def main() -> ScanResult:
@@ -462,7 +462,7 @@ def main() -> ScanResult:
 
     detector_data = load_json_file(
         path_arg=args.config,
-        env_var="DETECTOR_KEYWORDS_FILE",
+        env_path=None,
         filename="detector_keywords.json",
         default=DEFAULT_DETECTOR_DATA,
         label="detector keywords",
@@ -470,7 +470,9 @@ def main() -> ScanResult:
     domain_config = detector_data.get("domains", {})
     keywords_config = detector_data.get("keywords", {})
 
-    result = analyze_file(args.file_path, domain_config, keywords_config)
+    # Standalone run has no secret source: fixed dev-only key (use cli.py or the API for real use).
+    result = analyze_file(args.file_path, domain_config, keywords_config,
+                          b"dev-only-standalone-detector-key")
 
     if result is None:
         sys.exit(2)
