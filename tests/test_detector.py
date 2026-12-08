@@ -427,6 +427,58 @@ class MailClientBehaviourTest(unittest.TestCase):
         self.assertEqual(details(scan(text), "attachment"), [])
 
 
+class EncodingEdgeTest(unittest.TestCase):
+    def test_quoted_printable_attached_email(self):
+        text = email_text(
+            'From: a@evil.example\nContent-Type: multipart/mixed; boundary=3D"B"\n\n--B\n'
+            'Content-Disposition: attachment; filename=3D"invoice.pdf.exe"\n\nMZ\n--B--',
+            extra="Content-Type: message/rfc822\nContent-Transfer-Encoding: quoted-printable\n")
+        self.assertTrue(found(scan(text), "attachment", "invoice.pdf.exe"))
+
+    def test_unclosed_encoded_words_are_fast(self):
+        junk = "=?a?q?x" * 30_000
+        started = time.perf_counter()
+        scan(f"From: a@b.example\nTo: {junk}\n\nTo: {junk}")
+        scan(email_text("hi", extra=f"Content-Disposition: attachment; filename={junk}\n"))
+        scan(f"From: a@b.example\nTo: {'=?utf-8?q?a?= ' * 60_000}\n\nhi")
+        self.assertLess(time.perf_counter() - started, 3)
+
+    def test_encoded_words_split_inside_a_character(self):
+        data = "\u05e9\u05dc\u05d5\u05dd".encode()
+        words = " ".join(f"=?utf-8?b?{base64.b64encode(data[i:i + 3]).decode()}?="
+                         for i in range(0, len(data), 3))
+        row = scan(email_text("hi", subject=f"Re: {words} !"))["scan"]
+        self.assertEqual(row["subject"], "Re: \u05e9\u05dc\u05d5\u05dd !")
+
+    def test_text_glued_to_a_url(self):
+        for body in ("Read \ufffdhttps://www.google.com\ufffd or https://www.microsoft.com\ufffdtoday.",
+                     "\u8bbf\u95eehttps://www.google.com\u67e5\u770b\u3002",
+                     "see https://google.io\ufffd now"):
+            result = scan(email_text(body))
+            self.assertFalse(found(result, "link", "non-Latin"), (body, details(result)))
+            self.assertFalse(found(result, "link", "imitates google: https://www.google.com"), body)
+
+    def test_mixed_alphabet_host_is_still_caught(self):
+        result = scan(email_text("http://www.payp\u0430l.com/login"))
+        self.assertTrue(found(result, "link", "non-Latin"))
+
+    def test_broken_uuencoded_part_does_not_crash(self):
+        scan(email_text("begin 644 x\n\u05d0 broken", extra="Content-Transfer-Encoding: x-uuencode\n"))
+
+    def test_two_at_signs_is_not_an_address(self):
+        for sender in ("PayPal <service@paypal.com@evil.example>", "service@paypal.com@evil.example"):
+            result = scan(email_text("hi", sender=sender))
+            self.assertIsNone(result["scan"]["sender_address"], sender)
+            self.assertIsNone(result["scan"]["sender_domain"], sender)
+            self.assertTrue(found(result, "header", "no usable sender"), sender)
+
+    def test_empty_comment_does_not_hide_links(self):
+        for comment in ("<!-->", "<!--->"):
+            text = email_text(f'{comment} <a href="http://10.0.0.1/x">go</a> <!-- -->',
+                              extra="Content-Type: text/html\n")
+            self.assertTrue(found(scan(text), "link", "IP"), comment)
+
+
 class AttachmentTest(unittest.TestCase):
     def attachment_result(self, filename):
         text = (

@@ -161,19 +161,23 @@ def decode_bytes(data: bytes, charset: Optional[str]) -> str:
         return data.decode("utf-8", "replace")
 
 
+_ENCODED_WORD = r"=\?[^?\s]*\?[bqBQ]\?[^?\s]*\?="
+# Runs of neighbouring words are decoded together (a character may be split across two).
+# decode_header() is quadratic on long or unfinished input, so it only gets short runs.
+ENCODED_RUN_RE = re.compile(rf"{_ENCODED_WORD}(?:\s*{_ENCODED_WORD}){{0,50}}")
+
+
+def decode_run(match: re.Match) -> str:
+    try:
+        chunks = decode_header(match.group())
+    except (HeaderParseError, ValueError):  # e.g. broken base64
+        return match.group()
+    return "".join(decode_bytes(chunk, charset) for chunk, charset in chunks)
+
+
 def decode_words(value: str) -> str:
     """Decode RFC 2047 words such as =?utf-8?b?...?= inside a header value."""
-    try:
-        chunks = decode_header(value)
-    except (HeaderParseError, ValueError):  # e.g. broken base64
-        return value
-    decoded = []
-    for chunk, charset in chunks:
-        if isinstance(chunk, bytes):
-            # decode_header returns the unencoded parts as raw-unicode-escape bytes.
-            chunk = decode_bytes(chunk, charset or "raw-unicode-escape")
-        decoded.append(chunk)
-    return "".join(decoded)
+    return ENCODED_RUN_RE.sub(decode_run, value)
 
 
 def one_line(text: str) -> str:
@@ -192,9 +196,11 @@ def header_text(message: Message, name: str) -> Optional[str]:
 # Addresses
 # ---------------------------------------------------------------------------
 
+_TOKEN_CHARS = r"[^\s<>()\[\],;:\"]"
 _ADDRESS_CHARS = r"[^\s<>()\[\],;:\"@]"
-# The lookbehind makes a match start only at the beginning of a token (keeps it fast).
-ADDRESS_RE = re.compile(rf"(?<!{_ADDRESS_CHARS}){_ADDRESS_CHARS}+@{_ADDRESS_CHARS}+")
+# A match must be a whole token: that rejects "a@trusted.com@evil.com" instead of reading
+# half of it, and keeps the search fast.
+ADDRESS_RE = re.compile(rf"(?<!{_TOKEN_CHARS}){_ADDRESS_CHARS}+@{_ADDRESS_CHARS}+(?!{_TOKEN_CHARS})")
 ANGLE_ADDRESS_RE = re.compile(rf"<\s*({_ADDRESS_CHARS}+@{_ADDRESS_CHARS}+)\s*>")
 QUOTED_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 DOMAIN_RE = re.compile(r"[\w.-]+")
@@ -316,11 +322,16 @@ KNOWN_HEADERS = (
     "Return-Path", "Message-ID", "Delivered-To",
 )
 # A URL in running text ends at spaces, quotes and typographic punctuation (curly quotes,
-# dashes, ellipsis, guillemets, CJK punctuation).
+# dashes, ellipsis, guillemets, CJK punctuation, undecodable bytes).
 _URL_END = (r"""\s<>"'`|\u00ab\u00bb\u2013\u2014\u2018\u2019\u201c\u201d\u2026"""
-            r"""\u3001\u3002\u300c-\u3011\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f""")
+            r"""\u3001\u3002\u300c-\u3011\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f\ufffd""")
 URL_RE = re.compile(rf"(?:https?://|(?<![\w@./-])www\.)[^{_URL_END}]+", re.IGNORECASE)
 DECODED_ENCODINGS = ("base64", "quoted-printable", "uuencode", "x-uuencode")
+# Endings after which a link is certainly complete or a bare word is certainly a web address.
+COMMON_ENDINGS = ("com", "net", "org", "gov", "edu", "il", "uk", "de")
+# Chinese and Japanese put no space after a URL: "https://google.com<word>".
+GLUED_TEXT_RE = re.compile(
+    rf"((?:https?://|www\.)[a-z0-9.-]+\.(?:{'|'.join(COMMON_ENDINGS)}))[^\x00-\x7f]", re.IGNORECASE)
 LOOKS_LIKE_HTML_RE = re.compile(r"<(?:html|body|div|table|a\s)", re.IGNORECASE)
 
 
@@ -422,8 +433,11 @@ class HtmlReader(HTMLParser):
 
 
 def trim_url(url: str) -> str:
-    """Remove sentence punctuation that follows a URL in running text."""
+    """Remove sentence punctuation and words that follow a URL in running text."""
     url = url[:MAX_URL_LENGTH]
+    glued = GLUED_TEXT_RE.match(url)
+    if glued:
+        url = glued.group(1)
     while url and url[-1] in ".,;:!?*)]}":
         opening = {")": "(", "]": "["}.get(url[-1])
         if opening and url.count(opening) >= url.count(url[-1]):
@@ -439,6 +453,7 @@ def urls_in(text: str) -> list[Link]:
 def read_html(html: str) -> tuple[str, list[Link]]:
     """(visible text, links) of an HTML body."""
     reader = HtmlReader()
+    html = re.sub(r"<!---?>", "", html)     # an empty comment to browsers, unclosed to Python
     try:
         reader.feed(html)
         reader.close()
@@ -479,10 +494,11 @@ def child_parts(part: Message) -> list[Message]:
     encoding = transfer_encoding(part)
     if part.get_content_type() != "message/rfc822" or encoding not in DECODED_ENCODINGS:
         return children
-    # The standard parser does not decode an encoded attached email, so do it here.
+    # The standard parser does not decode an encoded attached email, so do it here. It
+    # has already read the encoded text as headers and body; join them again first.
     wrapper = Message()
     wrapper["Content-Transfer-Encoding"] = encoding
-    wrapper.set_payload(str(children[0].get_payload()))
+    wrapper.set_payload(children[0].as_string())
     return [parse_message(clean_text(part_text(wrapper)).lstrip())[0]]
 
 
@@ -505,7 +521,10 @@ def part_text(part: Message) -> str:
     if encoding == "quoted-printable":
         return decode_quoted_printable(str(part.get_payload()), part.get_content_charset())
     if encoding in DECODED_ENCODINGS:
-        data = part.get_payload(decode=True) or b""
+        try:
+            data = part.get_payload(decode=True) or b""
+        except Exception:                   # older Pythons raise uu.Error on broken uuencode
+            return str(part.get_payload())
         return decode_bytes(data, part.get_content_charset())
     return str(part.get_payload())      # already text; decoding again would damage it
 
@@ -754,8 +773,6 @@ WEB_LINK_RE = re.compile(r"(https?:|//|www\.)", re.IGNORECASE)
 # Link text that is itself a web address, e.g. "https://www.paypal.com/login".
 SHOWN_ADDRESS_RE = re.compile(
     r"(https?://|www\.)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/:?#]\S*)?", re.IGNORECASE)
-# Without "http" or "www", other endings are usually file or product names (setup.py, Node.js).
-BARE_ADDRESS_ENDINGS = ("com", "net", "org", "gov", "edu", "il", "uk", "de")
 # Query parameters in which link-rewriting services carry the real destination.
 REDIRECT_PARAMETERS = ("url", "q", "u", "target", "redirect")
 # URL-safe base64 may contain "-" and "_", which also separate a prefix such as "track_".
@@ -825,7 +842,8 @@ def shown_domain_mismatch(link: Link, host: str, rules: dict) -> Optional[str]:
     if not match:
         return None
     prefix, shown = match.group(1), match.group(2).lower()
-    if not prefix and shown.rsplit(".", 1)[-1] not in BARE_ADDRESS_ENDINGS:
+    # Without "http" or "www", other endings are usually file names (setup.py, Node.js).
+    if not prefix and shown.rsplit(".", 1)[-1] not in COMMON_ENDINGS:
         return None
     if registrable_domain(shown) == registrable_domain(host):
         return None
