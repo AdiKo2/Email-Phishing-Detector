@@ -479,6 +479,72 @@ class EncodingEdgeTest(unittest.TestCase):
             self.assertTrue(found(scan(text), "link", "IP"), comment)
 
 
+class LastReviewTest(unittest.TestCase):
+    def nested(self, levels):
+        text = "From: x@evil.example\n"
+        for depth in range(levels):
+            text += f"Content-Type: multipart/mixed; boundary=b{depth}\n\n--b{depth}\n"
+        return text + "\nhi"
+
+    def test_deep_nesting_inside_an_encoded_attached_email(self):
+        extra = "Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n"
+        for body in (self.nested(300), base64.b64encode(self.nested(1500).encode()).decode()):
+            self.assertTrue(found(scan(email_text(body, extra=extra)), "header", "could not be read"))
+
+    def test_forwarded_recipient_in_decoded_body(self):
+        plain = "To: <carol@corp.example>\nhttp://10.0.0.1/u/carol@corp.example\n"
+        bodies = {
+            "Content-Transfer-Encoding: base64\n": base64.b64encode(plain.encode()).decode(),
+            "Content-Type: text/html\n": "<div>hi</div><b>To:</b> &lt;carol@corp.example&gt;<br>"
+                                         "http://10.0.0.1/u/carol@corp.example",
+            "Content-Transfer-Encoding: quoted-printable\n":
+                "To: <carol@co=\nrp.example>\nhttp://10.0.0.1/u/carol@corp.example\n",
+        }
+        for extra, body in bodies.items():
+            result = scan(email_text(body, extra=extra, subject="Fwd: carol@corp.example"))
+            self.assertNotIn("carol@", json.dumps(result), extra)
+
+    def test_slow_charset_aliases(self):
+        body = base64.b64encode(b"aaaaaaaaaa-" + b"ba" * 500_000).decode()
+        for charset in ("-punycode", "punycode-", "_idna", '"punycode"'):
+            extra = (f"Content-Type: text/plain; charset={charset}\n"
+                     "Content-Transfer-Encoding: base64\n")
+            started = time.perf_counter()
+            scan(email_text(body, extra=extra))
+            self.assertLess(time.perf_counter() - started, 3, charset)
+
+    def test_at_sign_in_a_name(self):
+        result = scan(email_text("hi", sender='"Life@Acme" <news@acme.example>'))
+        self.assertEqual(details(result, "sender"), [])
+
+    def test_full_width_characters_in_a_link(self):
+        for url in ("http://10.0.0.1\uff0fpaypal.com/x", "http://paypal.com\uff2010.0.0.1/x"):
+            text = email_text(f'<a href="{url}">a</a>', extra="Content-Type: text/html\n")
+            self.assertTrue(found(scan(text), "link", "IP"), url)
+
+    def test_sender_cannot_fake_a_dmarc_pass(self):
+        header = ('Authentication-Results: mx; spf=fail (bad; dmarc=pass) '
+                  'smtp.mailfrom="x;dmarc=pass@evil.example"; smtp.helo=dmarc=pass@evil.example; '
+                  "dkim=fail; dmarc=fail\n")
+        self.assertTrue(found(scan(email_text("hi", extra=header)), "header", "DKIM, DMARC, SPF"))
+
+    def test_lookalike_host_is_not_shortened(self):
+        result = scan(email_text("https://secure.net\u0430pp.com/login"))
+        self.assertTrue(found(result, "link", "non-Latin"))
+
+    def test_styled_and_comment_display_names(self):
+        full_width = "".join(chr(ord(c) + 0xFEE0) for c in "PayPal")
+        for sender in (f"{full_width} <x@evil.example>", "x@evil.example (PayPal Support)"):
+            result = scan(email_text("hi", sender=sender))
+            self.assertTrue(found(result, "sender", "claims to be paypal"), sender)
+
+    def test_blocklist_applies_under_a_trusted_domain(self):
+        rules = detector.load_rules()
+        rules["blocked_domains"] = ["sites.google.com"]
+        result = scan(email_text("https://sites.google.com/view/x"), rules=rules)
+        self.assertTrue(found(result, "link", "blocked"))
+
+
 class AttachmentTest(unittest.TestCase):
     def attachment_result(self, filename):
         text = (
