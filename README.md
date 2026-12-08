@@ -65,5 +65,7 @@ Set these environment variables (there is no `.env` file on the instances):
 
 - The app does not follow password rotation: restart it after RDS rotates the password,
   or disable rotation for the demo.
+- If you start the app without the Dockerfile (for example with systemd), keep
+  `--timeout-keep-alive 65`: it must exceed the load balancer's idle timeout.
 - `served_by` is the EC2 instance ID. If the app runs in a container, set the instance's
   metadata hop limit to 2, or it falls back to the container's hostname.
