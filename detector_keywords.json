@@ -51,7 +51,8 @@
     "dropbox.com", "facebook.com", "facebookmail.com", "fedex.com", "gmail.com",
     "google.com", "google.co.il", "google.co.uk", "googlemail.com", "icloud.com",
     "instagram.com", "linkedin.com", "live.com", "microsoft.com", "microsoftonline.com",
-    "netflix.com", "office.com", "outlook.com", "paypal.com", "whatsapp.com",
+    "netflix.com", "office.com", "office365.com", "outlook.com", "paypal.com",
+    "paypal-communication.com", "cloud.microsoft", "whatsapp.com",
     "youtu.be", "youtube.com"
   ],
   "free_mail_domains": [

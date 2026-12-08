@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict
@@ -236,6 +237,65 @@ class BodyTest(unittest.TestCase):
         self.assertEqual(scan(text)["scan"]["subject"], "ab[31mc")
 
 
+class FalsePositiveTest(unittest.TestCase):
+    def test_real_brand_domains_are_not_imitations(self):
+        for domain in ("amazon.de", "amazon.co.il", "cloud.com", "paypal-communication.com",
+                       "outlook.cloud.microsoft", "outlook.office365.com"):
+            result = scan(email_text(f"see https://{domain}/x", sender=f"x@{domain}"))
+            self.assertEqual(result["scan"]["risk_score"], 0, (domain, details(result)))
+
+    def test_file_names_as_link_text(self):
+        html = "".join(f'<a href="https://example.org/f">{n}</a>'
+                       for n in ("Node.js", "Q3-report.pptx", "logs.zip"))
+        result = scan(email_text(html, extra="Content-Type: text/html\n"))
+        self.assertEqual(result["scan"]["risk_score"], 0)
+
+    def test_forwarder_dkim_failure_with_dmarc_pass(self):
+        header = ("Authentication-Results: mx; dkim=pass header.d=example.org; "
+                  "dkim=fail header.d=esp.example; spf=pass; dmarc=pass\n")
+        self.assertEqual(details(scan(email_text("hi", extra=header)), "header"), [])
+
+
+class HostileInputTest(unittest.TestCase):
+    def html(self, body):
+        return scan(email_text(body, extra="Content-Type: text/html\n"))
+
+    def test_long_encoded_href_is_fast(self):
+        started = time.perf_counter()
+        self.html('<a href="http://x.example/%' + "25" * 40000 + '">x</a>')
+        self.assertLess(time.perf_counter() - started, 3)
+
+    def test_malformed_mime_parameter(self):
+        multipart = ("From: a@example.org\nContent-Type: multipart/mixed; boundary=x; a*0=1; a*=2"
+                     "\n\n--x\nContent-Type: text/plain; a*0=1; a*=2\n"
+                     "Content-Transfer-Encoding: base64\n\ncGFzc3dvcmQ=\n--x--\n")
+        self.assertTrue(found(scan(multipart), "wording", "password"))
+        self.assertEqual(detector.sender_domain_of(multipart), "example.org")
+
+    def test_hidden_characters_inside_encoded_address(self):
+        for header in ("From", "Reply-To"):
+            word = base64.b64encode(b"a\x00\x1bb@evil.example").decode()
+            row = scan(f"{header}: =?utf-8?b?{word}?=\n\nhi")["scan"]
+            self.assertNotIn("\\u00", json.dumps(row))
+
+    def test_html_entities_cannot_hide_words(self):
+        result = self.html("Ver&#8203;ify your acc&shy;ount pass&zwnj;word")
+        self.assertTrue(found(result, "wording", "verify your account"))
+        self.assertTrue(found(result, "wording", "password"))
+
+    def test_area_tag_does_not_swallow_later_urls(self):
+        result = self.html('<map><area href="https://google.com"></map> http://10.0.0.1/x')
+        self.assertTrue(found(result, "link", "IP"))
+
+    def test_trusted_target_with_misleading_text(self):
+        result = self.html('<a href="https://www.google.com/url?q=x">https://www.mybank.example</a>')
+        self.assertTrue(found(result, "link", "mybank.example"))
+
+    def test_date_that_overflows_in_utc(self):
+        result = scan(email_text("hi", extra="Date: Fri, 31 Dec 9999 23:00:00 -1400\n"))
+        self.assertIsNone(result["scan"]["claimed_sent_at"])
+
+
 class AttachmentTest(unittest.TestCase):
     def attachment_result(self, filename):
         text = (
@@ -276,6 +336,30 @@ class PrivacyTest(unittest.TestCase):
             '<a href="http://10.0.0.1/jane%2540upwind%252Eio">jane@upwind.io</a>\n'
         )
         self.assert_hidden(scan(text))
+
+    def test_envelope_sender_is_not_a_recipient(self):
+        text = ("Received: from mx (envelope-from <billing@evil.example>) for <jane@upwind.io>;\n"
+                "From: billing@evil.example\nTo: jane@upwind.io\n"
+                "Subject: from billing@evil.example\n\nx")
+        row = scan(text)["scan"]
+        self.assertEqual(row["sender_address"], "billing@evil.example")
+        self.assertEqual(row["subject"], "from billing@evil.example")
+
+    def test_longer_address_is_not_the_recipient(self):
+        text = "From: marijane@upwind.io\nTo: jane@upwind.io\nSubject: marijane@upwind.io\n\nx"
+        row = scan(text)["scan"]
+        self.assertEqual(row["sender_address"], "marijane@upwind.io")
+        self.assertEqual(row["subject"], "marijane@upwind.io")
+
+    def test_forwarded_to_header(self):
+        text = "From: a@b.example\nX-Forwarded-To: jane@upwind.io\nSubject: jane@upwind.io\n\nx"
+        self.assert_hidden(scan(text))
+
+    def test_base64_address_in_link_path(self):
+        encoded = base64.b64encode(b"Jane@upwind.io").decode()
+        result = scan(email_text(f"http://10.0.0.1/u/{encoded}"))
+        self.assertNotIn(encoded.rstrip("="), json.dumps(result))
+        self.assertTrue(found(result, "link", "http://10.0.0.1/u/"))
 
     def test_empty_hmac_key_rejected(self):
         with self.assertRaises(ValueError):

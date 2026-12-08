@@ -7,6 +7,7 @@ The only file it reads is the rules file. Nothing is written or logged.
 The output follows docs/data-model.md.
 """
 import argparse
+import base64
 import codecs
 import hashlib
 import hmac
@@ -190,7 +191,7 @@ DOMAIN_RE = re.compile(r"[\w.-]+")
 
 def normalise_address(address: str) -> Optional[str]:
     """Lowercase an address; None if it is not usable."""
-    local, _, domain = address.lower().strip("'").rpartition("@")
+    local, _, domain = clean_text(address).lower().strip("'").rpartition("@")
     domain = domain.strip(".'")
     if not local or not DOMAIN_RE.fullmatch(domain) or len(domain) > 253:
         return None
@@ -232,20 +233,24 @@ def domain_of(address: Optional[str]) -> Optional[str]:
 
 RECIPIENT_HEADERS = (
     "To", "Cc", "Bcc", "Delivered-To", "X-Original-To", "Envelope-To", "X-Envelope-To",
-    "Apparently-To", "Resent-To",
+    "Apparently-To", "Resent-To", "X-Forwarded-To", "X-Rcpt-To", "Original-Recipient",
 )
 # Recipient lines anywhere in the text, including folded and forwarded ones.
 RECIPIENT_LINE_RE = re.compile(
     rf"^[ \t>]*(?:{'|'.join(RECIPIENT_HEADERS)}):(.*(?:\n[ \t]+.*)*)",
     re.IGNORECASE | re.MULTILINE,
 )
+# Received headers also name the envelope sender, so take only the "for" address.
+RECEIVED_FOR_RE = re.compile(r"\bfor\s+<?([^\s<>;]+@[^\s<>;]+)", re.IGNORECASE)
 
 
 def recipient_addresses(content: str, message: Message) -> list[str]:
     """Every recipient address in the email, so it can be kept out of the output."""
     values = RECIPIENT_LINE_RE.findall(content)
-    for name in RECIPIENT_HEADERS + ("Received",):      # "Received: ... for <address>"
+    for name in RECIPIENT_HEADERS:
         values.extend(str(value) for value in message.get_all(name, []))
+    for received in message.get_all("Received", []):
+        values.extend(RECEIVED_FOR_RE.findall(str(received)))
 
     addresses = set()
     for value in values:
@@ -262,14 +267,18 @@ def redact(text: str, recipients: list[str]) -> str:
         local, _, domain = address.rpartition("@")
         if local not in text.lower():
             continue
-        pattern = rf"{re.escape(local)}(?:@|%40|=){re.escape(domain)}"
+        # The edges stop "dan@x.co" from matching inside "jordan@x.co" or "dan@x.com".
+        pattern = (rf"(?<![A-Za-z0-9]){re.escape(local)}(?:@|%40|=)"
+                   rf"{re.escape(domain)}(?![A-Za-z0-9])")
         text = re.sub(pattern, "[recipient]", text, flags=re.IGNORECASE)
     return text
 
 
 def unless_recipient(address: Optional[str], recipients: list[str]) -> Optional[str]:
     """None for a sender or reply-to that gives away a recipient (self-spoofing)."""
-    if address is None or redact(address, recipients) != address:
+    if address is None or address in recipients:
+        return None
+    if redact(address, recipients) != address:     # e.g. bounce+jane=upwind.io@evil.com
         return None
     return address
 
@@ -301,6 +310,24 @@ class Email:
     attachments: list[str]      # file names
 
 
+class TolerantMessage(Message):
+    """The standard library crashes on some malformed header parameters; read those by hand."""
+
+    def get_param(self, param, failobj=None, header="content-type", unquote=True):
+        try:
+            return super().get_param(param, failobj, header, unquote)
+        except (TypeError, ValueError):
+            match = re.search(rf'\b{param}\s*=\s*"?([^";\r\n]+)', str(self.get(header, "")),
+                              re.IGNORECASE)
+            return match.group(1) if match else failobj
+
+
+def html_link(url: str, shown_text: str = "") -> Link:
+    """A link from an HTML attribute, cleaned and bounded in length."""
+    return Link(clean_text(url).strip()[:MAX_URL_LENGTH],
+                " ".join(clean_text(shown_text).split())[:MAX_URL_LENGTH])
+
+
 class HtmlReader(HTMLParser):
     """Collects the visible text and the link targets of an HTML body."""
 
@@ -319,11 +346,13 @@ class HtmlReader(HTMLParser):
         attributes = dict(attributes)
         if tag in ("script", "style"):
             self._inside_script_or_style = True
-        elif tag in ("a", "area"):
+        elif tag == "a":
             self._finish_link()
             self._href = attributes.get("href")
+        elif tag == "area" and attributes.get("href"):     # has no end tag and no text
+            self.links.append(html_link(attributes["href"]))
         elif tag == "form" and attributes.get("action"):
-            self.links.append(Link(attributes["action"].strip()))
+            self.links.append(html_link(attributes["action"]))
         if tag in self.BREAKING_TAGS:
             self._add_text(" ")
 
@@ -352,8 +381,7 @@ class HtmlReader(HTMLParser):
 
     def _finish_link(self) -> None:
         if self._href is not None:
-            shown = " ".join("".join(self._link_text).split())
-            self.links.append(Link(self._href.strip(), shown[:MAX_URL_LENGTH]))
+            self.links.append(html_link(self._href, "".join(self._link_text)))
         self._href = None
         self._link_text = []
 
@@ -389,9 +417,9 @@ def read_html(html: str) -> tuple[str, list[Link]]:
 def parse_message(content: str) -> tuple[Message, bool]:
     """(message, has_headers). Plain text without email headers becomes the body."""
     try:
-        message = message_from_string(content)
+        message = message_from_string(content, _class=TolerantMessage)
     except RecursionError:              # absurdly deep multipart nesting
-        message = HeaderParser().parsestr(content)
+        message = HeaderParser(_class=TolerantMessage).parsestr(content)
     if any(name in message for name in KNOWN_HEADERS):
         return message, True
     plain = Message()
@@ -418,10 +446,7 @@ def part_text(part: Message) -> str:
 
 
 def attachment_name(part: Message) -> Optional[str]:
-    try:
-        name = part.get_filename()
-    except (TypeError, ValueError, LookupError):    # broken RFC 2231 parameters
-        return None
+    name = part.get_filename()
     return one_line(decode_words(name)) if name else None
 
 
@@ -447,7 +472,7 @@ def parse_email(content: str) -> Email:
             body, body_links = read_html(body)
         else:
             body_links = urls_in(body)
-        texts.append(body)
+        texts.append(clean_text(body))      # HTML entities can add invisible characters
         links.extend(body_links)
 
     return Email(message, has_headers, "\n".join(texts), links, attachments)
@@ -499,6 +524,20 @@ def plain_letters(word: str) -> str:
     return word.translate(LOOKALIKE_CHARACTERS).replace("rn", "m").replace("vv", "w")
 
 
+def has_suspicious_tld(host: str, rules: dict) -> bool:
+    return host.rsplit(".", 1)[-1] in rules["suspicious_tlds"]
+
+
+def is_misspelling(word: str, brand: str) -> bool:
+    # Only long brands with the same first letter: "mail" and "cloud" are real words,
+    # not misspellings of "gmail" and "icloud".
+    return len(brand) >= 6 and word[:1] == brand[:1] and is_one_typo_apart(word, brand)
+
+
+def is_country_domain(domain: str, rules: dict) -> bool:
+    return len(domain.rsplit(".", 1)[-1]) == 2 and not has_suspicious_tld(domain, rules)
+
+
 def names_a_brand(subdomains: str, rules: dict) -> bool:
     """True for paypal.evil.com or microsoftonline.com.evil.com style prefixes."""
     if set(re.split(r"[.-]", subdomains)) & set(rules["brands"]):
@@ -511,20 +550,17 @@ def imitated_brand(domain: str, rules: dict) -> Optional[str]:
     if is_listed(domain, rules["trusted_domains"]):
         return None
     name = registrable_domain(domain, rules).split(".")[0]
+    if name in rules["brands"] and is_country_domain(domain, rules):
+        return None                                 # e.g. amazon.de
     for word in [name, *name.split("-")]:
         for brand in rules["brands"]:
-            # Typos are only checked for long brands: "mail" is not a misspelled "gmail".
-            if plain_letters(word) == brand or (len(brand) >= 6 and is_one_typo_apart(word, brand)):
+            if plain_letters(word) == brand or is_misspelling(word, brand):
                 return brand
     return None
 
 
 def is_punycode(host: str) -> bool:
     return not host.isascii() or any(label.startswith("xn--") for label in host.split("."))
-
-
-def has_suspicious_tld(host: str, rules: dict) -> bool:
-    return host.rsplit(".", 1)[-1] in rules["suspicious_tlds"]
 
 
 # ---------------------------------------------------------------------------
@@ -587,10 +623,21 @@ def parse_sent_at(value: Optional[str]) -> Optional[datetime]:
         sent_at = parsedate_to_datetime(value)
         if sent_at.tzinfo is None:
             sent_at = sent_at.replace(tzinfo=timezone.utc)
+        sent_at.astimezone(timezone.utc)    # overflows for dates at the very edge
         # No real time zone is further than 14 hours, and PostgreSQL rejects large offsets.
         return sent_at if abs(sent_at.utcoffset()) <= timedelta(hours=14) else None
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
+
+
+def failed_authentication(results: str) -> list[str]:
+    """Methods that failed, from the topmost header (added by the receiving server)."""
+    results = results.lower()
+    if re.search(r"\bdmarc=pass\b", results):
+        return []               # forwarders and mailing services often break one signature
+    failed = set(re.findall(r"\b(spf|dkim|dmarc)=fail\b", results))
+    passed = set(re.findall(r"\b(spf|dkim|dmarc)=pass\b", results))
+    return sorted(failed - passed)
 
 
 def check_headers(email: Email, sender: Optional[str], reply_to: Optional[str],
@@ -608,8 +655,7 @@ def check_headers(email: Email, sender: Optional[str], reply_to: Optional[str],
             add("header_reply_to",
                 f"Reply-To goes to {reply_domain}, not to the sender domain {sender_domain}")
 
-    results = " ".join(str(v) for v in email.headers.get_all("Authentication-Results", []))
-    failed = sorted(set(re.findall(r"\b(spf|dkim|dmarc)=fail\b", results.lower())))
+    failed = failed_authentication(str(email.headers.get("Authentication-Results", "")))
     if failed:
         add("header_auth_failed",
             f"Sender authentication failed: {', '.join(failed).upper()}")
@@ -626,7 +672,7 @@ WEB_LINK_RE = re.compile(r"(https?:|//|www\.)", re.IGNORECASE)
 # Link text that is itself a web address, e.g. "https://www.paypal.com/login".
 SHOWN_ADDRESS_RE = re.compile(
     r"(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/:?#]\S*)?", re.IGNORECASE)
-FILE_ENDINGS = ("pdf", "doc", "docx", "xls", "xlsx", "png", "jpg", "jpeg", "txt", "htm", "html")
+BASE64_RE = re.compile(r"[A-Za-z0-9+_-]{8,}={0,2}")
 
 
 def split_url(url: str) -> Optional[SplitResult]:
@@ -666,12 +712,28 @@ def has_odd_port(parts: SplitResult) -> bool:
         return True
 
 
+def hide_encoded_address(match: re.Match) -> str:
+    """Phishing links often carry the victim's address base64-encoded in the path."""
+    token = match.group().rstrip("=").replace("-", "+").replace("_", "/")
+    try:
+        decoded = base64.b64decode(token + "=" * (-len(token) % 4)).decode("ascii")
+    except ValueError:                              # not base64, or not text
+        return match.group()
+    return "[encoded address]" if ADDRESS_RE.search(decoded) else match.group()
+
+
 def display_url(url: str) -> str:
     """A URL safe to show: no query or fragment (they often carry the victim's address)."""
     url = url.split("?", 1)[0].split("#", 1)[0]
     while unquote(url) != url:                      # so encoded addresses can be redacted
         url = unquote(url)
-    return url
+    return BASE64_RE.sub(hide_encoded_address, url)
+
+
+def is_file_name(text: str, rules: dict) -> bool:
+    """"report.pdf" and "Node.js" look like domains but are not ("paypal.com" is one)."""
+    ending = text.rsplit(".", 1)[-1]
+    return ending != "com" and any(ending in group for group in rules["attachment_extensions"].values())
 
 
 def shown_domain_mismatch(link: Link, host: str, rules: dict) -> Optional[str]:
@@ -681,9 +743,12 @@ def shown_domain_mismatch(link: Link, host: str, rules: dict) -> Optional[str]:
         return None
     shown = match.group(1).lower()
     shown = shown[4:] if shown.startswith("www.") else shown
-    if shown.rsplit(".", 1)[-1] in FILE_ENDINGS:    # "report.pdf" is a file name
+    if is_file_name(shown, rules):
         return None
     if registrable_domain(shown, rules) == registrable_domain(host, rules):
+        return None
+    trusted = rules["trusted_domains"]
+    if is_listed(shown, trusted) and is_listed(host, trusted):     # e.g. youtube.com -> youtu.be
         return None
     return shown
 
@@ -696,11 +761,13 @@ def check_web_link(link: Link, parts: SplitResult, rules: dict) -> list[Finding]
     def add(rule: str, description: str) -> None:
         found.append(finding("link", rule, f"{description}: {shown_url}", rules))
 
+    mismatch = shown_domain_mismatch(link, host, rules)
+    if mismatch:                        # checked even for trusted hosts: they can redirect
+        add("link_text_mismatch", f"Link text shows {mismatch} but opens")
+    if is_listed(host, rules["trusted_domains"]):
+        return found
     if is_listed(host, rules["blocked_domains"]):
         add("link_blocked_domain", "Link to a blocked domain")
-    mismatch = shown_domain_mismatch(link, host, rules)
-    if mismatch:
-        add("link_text_mismatch", f"Link text shows {mismatch} but opens")
     if "@" in parts.netloc:
         add("link_userinfo", "Link hides its real host behind an '@'")
     if link.url.lower().startswith("http:"):
@@ -745,9 +812,10 @@ def check_links(links: list[Link], rules: dict) -> tuple[list[Finding], bool]:
         if not WEB_LINK_RE.match(link.url):         # mailto:, cid:, #anchor ...
             continue
         parts = split_url(link.url)
-        if parts is None or is_listed(host_of(parts), rules["trusted_domains"]):
+        if parts is None:
             continue
-        has_untrusted_link = True
+        if not is_listed(host_of(parts), rules["trusted_domains"]):
+            has_untrusted_link = True
         found.extend(check_web_link(link, parts, rules))
     return found, has_untrusted_link
 
