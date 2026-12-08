@@ -8,8 +8,17 @@ import stat
 import sys
 import ipaddress
 import difflib
-from dataclasses import dataclass, fields
-from typing import Optional
+import hashlib
+import hmac
+import secrets
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email import message_from_string
+from email.header import decode_header, make_header
+from email.message import Message
+from email.utils import getaddresses, parsedate_to_datetime
+from typing import Literal, Optional
 
 
 # Minimal fallback so the script still works if the config file is
@@ -45,48 +54,68 @@ DEFAULT_DETECTOR_DATA = {"domains": DEFAULT_CONFIG, "keywords": DEFAULT_KEYWORDS
 URL_RE = re.compile(r"""(?:https?://|www\.)[^\s<>"')\]]+""", re.IGNORECASE)
 DOMAINISH_RE = re.compile(r"(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})", re.IGNORECASE)
 
-RECEIVER_RE = re.compile(r"^\s*To:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
-SENDER_RE = re.compile(r"^\s*From:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+# Any recipient header line (with folded continuation lines), wherever it appears.
+RECIPIENT_LINE_RE = re.compile(
+    r"^[ \t>]*(?:To|Cc|Bcc|Delivered-To|X-Original-To):(.*(?:\n[ \t]+.*)*)",
+    re.IGNORECASE | re.MULTILINE,
+)
 
-# Result tables. Each class is one table, each instance is one row.
+# Placeholders until the app runs on AWS and writes to RDS. The real HMAC key
+# comes from SSM Parameter Store, the instance ID from IMDSv2, the IDs from the DB.
+PLACEHOLDER_HMAC_KEY = secrets.token_bytes(32)
+PLACEHOLDER_INSTANCE_ID = "i-0000000000000000"
+PLACEHOLDER_ID = 1
+
+Verdict = Literal["phishing", "suspicious", "clean"]
+Source = Literal["upload", "gmail"]
+IndicatorType = Literal["link", "sender", "wording", "attachment", "history", "header"]
+Severity = Literal["low", "medium", "high"]
+
+
+# Result tables (see docs/data-model.md). Each instance is one row.
+# Timestamps are ISO 8601 strings.
 @dataclass
-class EmailRow:                 # table: emails
-    email_id: int               # primary key
-    file: str
-    sender: Optional[str]       # NULL when the text has no "From:" line
-    receiver: Optional[str]     # NULL when the text has no "To:" line
-    link_score: int             # highest single link score
-    keyword_score: int          # wording score, combo bonus included
-    total_score: int
-    verdict: str                # "SUSPICIOUS" or "OK"
+class ScanRow:                          # table: scans
+    id: int
+    created_at: str
+    sender_address: Optional[str]
+    sender_domain: Optional[str]
+    reply_to: Optional[str]
+    subject: Optional[str]
+    claimed_sent_at: Optional[str]      # from the Date: header, untrusted
+    recipient_domain: Optional[str]
+    recipient_hash: Optional[str]       # 64 hex characters
+    verdict: Verdict
+    risk_score: int                     # 0-100
+    source: Source
+    served_by: str
+    duration_ms: int
 
 
 @dataclass
-class LinkRow:                  # table: links
-    link_id: int                # primary key
-    email_id: int               # foreign key -> emails.email_id
-    url: str
-    domain: str
-    status: str                 # TRUSTED / UNTRUSTED / SUSPICIOUS
-    score: int
-
-
-@dataclass
-class IndicatorRow:             # table: indicators
-    indicator_id: int           # primary key
-    email_id: int               # foreign key -> emails.email_id
-    link_id: Optional[int]      # foreign key -> links.link_id, NULL for wording
-    source: str                 # "link", "keyword" or "combo"
-    indicator: str              # e.g. "lookalike_domain", "credentials"
-    value: str                  # the link or phrase that triggered it
+class ScanIndicatorRow:                 # table: scan_indicators
+    id: int
+    scan_id: int                        # foreign key -> scans.id
+    type: IndicatorType
+    severity: Severity
     points: int
+    detail: str                         # never contains a recipient address
+
+
+@dataclass
+class SenderReputationRow:              # table: sender_reputation
+    sender_domain: str
+    times_seen: int
+    times_flagged: int
+    first_seen: str
+    last_seen: str
 
 
 @dataclass
 class ScanResult:
-    email: EmailRow
-    links: list[LinkRow]
-    indicators: list[IndicatorRow]
+    scan: ScanRow
+    indicators: list[ScanIndicatorRow]
+    sender_reputation: Optional[SenderReputationRow]   # None without a sender domain
 
 def warn_if_writable_by_others(path: str) -> None:
     if os.stat(path).st_mode & stat.S_IWOTH:
@@ -236,15 +265,154 @@ def detect_phishy_keywords(text: str, keywords_config: dict) -> tuple[int, dict[
     return total_score, matched_by_category
 
 
-def extract_receiver(text: str) -> Optional[str]:
-    """Return the value of the first 'To:' line, or None if there is none."""
-    match = RECEIVER_RE.search(text)
-    return match.group(1) if match else None
+def header_text(message: Message, name: str) -> Optional[str]:
+    """Return a header as one decoded line, or None if it is missing or empty."""
+    value = message.get(name)
+    if value is None:
+        return None
+    try:
+        value = str(make_header(decode_header(value)))
+    except (ValueError, LookupError):   # broken encoded word or unknown charset
+        value = str(value)
+    return " ".join(value.split()) or None
 
-def extract_sender(text: str) -> Optional[str]:
-    """Return the value of the first 'From:' line, or None if there is none."""
-    match = SENDER_RE.search(text)
-    return match.group(1) if match else None
+
+def header_addresses(values: list) -> list[str]:
+    """Lowercase addresses found in header values; unparseable entries are skipped."""
+    addresses = (address.lower() for _, address in getaddresses([str(v) for v in values]))
+    return [a for a in addresses if "@" in a.strip("@")]
+
+
+def first_address(message: Message, name: str) -> Optional[str]:
+    return next(iter(header_addresses(message.get_all(name, [])[:1])), None)
+
+
+def recipient_addresses(content: str, message: Message) -> list[str]:
+    """Every recipient address in the email, so it can be kept out of the output."""
+    values = RECIPIENT_LINE_RE.findall(content)
+    for name in ("To", "Cc", "Bcc", "Delivered-To", "X-Original-To"):
+        values.extend(message.get_all(name, []))
+    # Longest first, so one address inside another does not leave a remainder.
+    return sorted(set(header_addresses(values)), key=len, reverse=True)
+
+
+def redact(text: Optional[str], recipients: list[str]) -> Optional[str]:
+    """Replace recipient addresses, plain or URL-encoded, with a marker."""
+    if text is None:
+        return None
+    for address in recipients:
+        local, _, domain = address.rpartition("@")
+        pattern = f"{re.escape(local)}(?:@|%40){re.escape(domain)}"
+        text = re.sub(pattern, "[recipient]", text, flags=re.IGNORECASE)
+    return text
+
+
+def parse_sent_at(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        sent_at = parsedate_to_datetime(value)
+        if sent_at.tzinfo is None:
+            sent_at = sent_at.replace(tzinfo=timezone.utc)
+        return sent_at.isoformat()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def severity_for(points: int) -> Severity:
+    if points >= 4:
+        return "high"
+    return "medium" if points >= 2 else "low"
+
+
+def analyze_text(content: str, domain_config: dict, keywords_config: dict,
+                 source: Source = "upload") -> ScanResult:
+    """Analyze one email held in memory. Nothing is written anywhere."""
+    started = time.perf_counter()
+    created_at = datetime.now(timezone.utc).isoformat()
+    content = content.lstrip("\ufeff\r\n")
+    message = message_from_string(content)
+    recipients = recipient_addresses(content, message)
+
+    suspicious_threshold = domain_config.get("suspicious_threshold", 3)
+    email_threshold = domain_config.get("email_threshold", 6)
+    weights = domain_config.get("weights", {})
+    indicators: list[ScanIndicatorRow] = []
+
+    def add_indicator(kind: IndicatorType, points: int, detail: str) -> None:
+        indicators.append(ScanIndicatorRow(len(indicators) + 1, PLACEHOLDER_ID, kind,
+                                           severity_for(points), points,
+                                           redact(detail, recipients)))
+
+    # 1. Link & domain check
+    links = extract_links(content)
+    max_link_score = 0
+    for link in links:
+        link_score, reasons = score_link(link, domain_config)
+        max_link_score = max(max_link_score, link_score)
+        for reason in reasons:
+            add_indicator("link", weights.get(reason, 0), f"{reason}: {link}")
+
+    # 2. Phishy keyword check
+    keyword_score, matched_keywords = detect_phishy_keywords(content, keywords_config)
+    categories = keywords_config.get("categories", {})
+    for category, phrases in matched_keywords.items():
+        for phrase in phrases:
+            add_indicator("wording", categories[category].get("weight", 1), f"{category}: {phrase}")
+
+    # Apply combo_bonus if credentials phrases appear alongside at least one link
+    if links and "credentials" in matched_keywords:
+        combo_bonus = keywords_config.get("combo_bonus", {}).get("credentials+link", 0)
+        if combo_bonus:
+            keyword_score += combo_bonus
+            add_indicator("wording", combo_bonus, "credentials wording together with a link")
+
+    # 3. Final score and verdict (placeholder scaling to 0-100)
+    total_score = max_link_score + keyword_score
+    risk_score = max(0, min(100, total_score * 10))
+    if total_score >= email_threshold:
+        verdict: Verdict = "phishing"
+    elif max_link_score >= suspicious_threshold or total_score > 0:
+        verdict = "suspicious"
+    else:
+        verdict = "clean"
+
+    # 4. Headers. A sender or reply-to that is also a recipient (self-spoofing)
+    # is left out, because recipient addresses must never be stored.
+    sender = first_address(message, "From")
+    sender_domain = sender.rpartition("@")[2] if sender else None
+    reply_to = first_address(message, "Reply-To")
+    recipient = first_address(message, "To")
+    recipient_domain = recipient_hash = None
+    if recipient:
+        recipient_domain = recipient.rpartition("@")[2]
+        recipient_hash = hmac.new(PLACEHOLDER_HMAC_KEY, recipient.encode("utf-8", "replace"),
+                                  hashlib.sha256).hexdigest()
+
+    scan = ScanRow(
+        id=PLACEHOLDER_ID,
+        created_at=created_at,
+        sender_address=None if sender in recipients else sender,
+        sender_domain=sender_domain,
+        reply_to=None if reply_to in recipients else reply_to,
+        subject=redact(header_text(message, "Subject"), recipients),
+        claimed_sent_at=parse_sent_at(header_text(message, "Date")),
+        recipient_domain=recipient_domain,
+        recipient_hash=recipient_hash,
+        verdict=verdict,
+        risk_score=risk_score,
+        source=source,
+        served_by=PLACEHOLDER_INSTANCE_ID,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+    )
+
+    # Placeholder: as if this were the first scan ever seen from this domain.
+    reputation = None
+    if sender_domain:
+        reputation = SenderReputationRow(sender_domain, 1, int(verdict == "phishing"),
+                                         created_at, created_at)
+
+    return ScanResult(scan, indicators, reputation)
 
 
 def analyze_file(file_path: str, domain_config: dict, keywords_config: dict) -> Optional[ScanResult]:
@@ -253,69 +421,7 @@ def analyze_file(file_path: str, domain_config: dict, keywords_config: dict) -> 
     except FileNotFoundError:
         print(f"Error: Could not find the file at '{file_path}'", file=sys.stderr)
         return None
-
-    email_id = 1                  # one email per run for now
-    trusted_domains = domain_config.get("trusted_domains", [])
-    weights = domain_config.get("weights", {})
-    suspicious_threshold = domain_config.get("suspicious_threshold", 3)
-    email_threshold = domain_config.get("email_threshold", 6)
-    link_rows: list[LinkRow] = []
-    indicator_rows: list[IndicatorRow] = []
-
-    def add_indicator(link_id, source, indicator, value, points):
-        indicator_rows.append(IndicatorRow(len(indicator_rows) + 1, email_id, link_id,
-                                           source, indicator, value, points))
-
-    # 1. Link & domain check
-    links = extract_links(content)
-    for link_id, link in enumerate(links, start=1):
-        domain = extract_domain_from_link(link)
-        link_score, reasons = score_link(link, domain_config)
-        if is_trusted_domain(domain, trusted_domains):
-            status = "TRUSTED"
-        elif link_score >= suspicious_threshold:
-            status = "SUSPICIOUS"
-        else:
-            status = "UNTRUSTED"
-        link_rows.append(LinkRow(link_id, email_id, link, domain, status, link_score))
-        for reason in reasons:
-            add_indicator(link_id, "link", reason, link, weights.get(reason, 0))
-    max_link_score = max((row.score for row in link_rows), default=0)
-
-    # 2. Phishy keyword check
-    keyword_score, matched_keywords = detect_phishy_keywords(content, keywords_config)
-    categories = keywords_config.get("categories", {})
-    for category, phrases in matched_keywords.items():
-        for phrase in phrases:
-            add_indicator(None, "keyword", category, phrase, categories[category].get("weight", 1))
-
-    # Apply combo_bonus if credentials phrases appear alongside at least one link
-    if links and "credentials" in matched_keywords:
-        combo_bonus = keywords_config.get("combo_bonus", {}).get("credentials+link", 0)
-        if combo_bonus:
-            keyword_score += combo_bonus
-            add_indicator(None, "combo", "credentials+link", "", combo_bonus)
-
-    # 3. Final score and verdict
-    total_score = max_link_score + keyword_score
-    suspicious = max_link_score >= suspicious_threshold or total_score >= email_threshold
-    email_row = EmailRow(email_id, file_path, extract_sender(content) , extract_receiver(content), max_link_score,
-                         keyword_score, total_score, "SUSPICIOUS" if suspicious else "OK")
-
-    return ScanResult(email_row, link_rows, indicator_rows)
-
-
-def print_table(name: str, row_type, rows: list) -> None:
-    """Print rows like an SQL client does: header, separator, one line per row."""
-    columns = [f.name for f in fields(row_type)]
-    cells = [["NULL" if getattr(r, c) is None else str(getattr(r, c)) for c in columns] for r in rows]
-    widths = [max([len(c)] + [len(row[i]) for row in cells]) for i, c in enumerate(columns)]
-    print(f"{name} ({len(rows)} row{'s' if len(rows) != 1 else ''})")
-    print(" | ".join(c.ljust(w) for c, w in zip(columns, widths)))
-    print("-+-".join("-" * w for w in widths))
-    for row in cells:
-        print(" | ".join(v.ljust(w) for v, w in zip(row, widths)))
-    print()
+    return analyze_text(content, domain_config, keywords_config)
 
 
 def main() -> ScanResult:

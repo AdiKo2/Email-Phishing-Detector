@@ -4,16 +4,7 @@ import sys
 from dataclasses import asdict
 from typing import Optional
 
-from detector import (
-    DEFAULT_DETECTOR_DATA, EmailRow, IndicatorRow, LinkRow, ScanResult,
-    analyze_file, load_json_file, print_table,
-)
-
-
-def print_result(result: ScanResult) -> None:
-    print_table("emails", EmailRow, [result.email])
-    print_table("links", LinkRow, result.links)
-    print_table("indicators", IndicatorRow, result.indicators)
+from detector import DEFAULT_DETECTOR_DATA, analyze_file, load_json_file
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,11 +16,6 @@ def build_parser() -> argparse.ArgumentParser:
         "-c", "--config",
         default=None,
         help="Optional path to detector_keywords.json",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output the result as JSON",
     )
     return parser
 
@@ -57,10 +43,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if result is None:  # analyze_file already printed the error
         return 2
 
-    if args.json:
-        print(json.dumps(asdict(result), indent=2))
-    else:
-        print_result(result)
+    print(json.dumps(asdict(result), indent=2))
 
     return 0
 

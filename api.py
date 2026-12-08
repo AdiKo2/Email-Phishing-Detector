@@ -1,6 +1,4 @@
 from pathlib import Path
-import os
-import tempfile
 import threading
 import webbrowser
 
@@ -8,7 +6,7 @@ from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 import uvicorn
 
-from detector import DEFAULT_DETECTOR_DATA, ScanResult, analyze_file, load_json_file
+from detector import DEFAULT_DETECTOR_DATA, ScanResult, analyze_text, load_json_file
 
 app = FastAPI(title="Email Phishing Detector")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -35,29 +33,19 @@ async def analyze_upload(file: UploadFile) -> ScanResult:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     try:
-        raw_bytes.decode("utf-8")
+        content = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise HTTPException(
             status_code=400,
             detail="Invalid file encoding. Please upload a UTF-8 text file.",
         ) from exc
 
-    # analyze_file() reads from a path, so save the upload to a temporary file first.
-    with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
-        tmp.write(raw_bytes)
-    try:
-        result = analyze_file(
-            tmp.name,
-            detector_data.get("domains", {}),
-            detector_data.get("keywords", {}),
-        )
-    finally:
-        os.unlink(tmp.name)
-
-    if result is None:
-        raise HTTPException(status_code=500, detail="Could not analyze the file.")
-    result.email.file = file.filename or "upload.txt"
-    return result
+    # Analyzed in memory: the raw email must not be written to disk.
+    return analyze_text(
+        content,
+        detector_data.get("domains", {}),
+        detector_data.get("keywords", {}),
+    )
 
 
 def launch_ui(host: str = "127.0.0.1", port: int = 8000) -> None:

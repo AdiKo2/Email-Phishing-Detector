@@ -66,11 +66,9 @@
         error.textContent = data.detail || "Something went wrong.";
         return;
       }
-      results.append(
-        renderTable("emails", [data.email]),
-        renderTable("links", data.links),
-        renderTable("indicators", data.indicators),
-      );
+      const summary = document.createElement("h2");
+      summary.textContent = `Verdict: ${data.scan.verdict} (risk score ${data.scan.risk_score}/100)`;
+      results.append(summary, renderTable("indicators", data.indicators));
     });
   </script>
 </body>
