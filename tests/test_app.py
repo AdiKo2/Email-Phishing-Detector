@@ -225,6 +225,21 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/scans", page)
 
+    def test_range_header_is_ignored(self):
+        # FileResponse in this Starlette version parses crafted ranges very slowly.
+        status, page = self.request("GET", "/", headers={"Range": "bytes=0-9"})
+        self.assertEqual(status, 200)
+        self.assertTrue(page.endswith(b"</html>\n"))
+
+    def test_huge_multipart_header_is_rejected_quickly(self):
+        body = (b'--B\r\nContent-Disposition: form-data; name="file"' + b";" * 2_000_000
+                + b"\r\n\r\nx\r\n--B--\r\n")
+        started = time.monotonic()
+        status, _ = self.request("POST", "/analyze", body,
+                                 {"Content-Type": "multipart/form-data; boundary=B"})
+        self.assertEqual(status, 400)
+        self.assertLess(time.monotonic() - started, 1)
+
     def test_only_the_documented_routes_exist(self):
         for path in ("/docs", "/redoc", "/openapi.json"):
             self.assertEqual(self.request("GET", path)[0], 404, path)

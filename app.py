@@ -21,7 +21,7 @@ from typing import Callable, Optional
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from python_multipart.multipart import parse_options_header
 from starlette.datastructures import Headers
@@ -430,8 +430,10 @@ def read_email_text(upload: UploadFile) -> str:
 
 
 @app.get("/")
-def serve_ui() -> FileResponse:
-    return FileResponse(INDEX_PATH)
+def serve_ui() -> HTMLResponse:
+    # Not FileResponse: this Starlette version parses a crafted Range header so
+    # slowly that it stalls the server (CVE-2025-62727).
+    return HTMLResponse(INDEX_PATH.read_text(encoding="utf-8"))
 
 
 # async: answered directly, even when all worker threads are busy with scans.
