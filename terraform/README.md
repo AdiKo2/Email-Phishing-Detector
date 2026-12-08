@@ -82,7 +82,8 @@ curl "$(terraform -chdir=terraform/app output -raw alb_url)/health"
 
 Run `apply` on the app stack again. The new code changes the launch template,
 and the Auto Scaling Group replaces the instances one at a time (about 15
-minutes for both, with no downtime):
+minutes for both, with no downtime). Do this only while **both instances are
+healthy**: the old zip is removed, so an instance still booting from it would fail.
 
 ```bash
 aws autoscaling describe-instance-refreshes --auto-scaling-group-name phishing-detector-asg --max-records 1
@@ -156,6 +157,18 @@ printf 'From: security@paypa1.com\nSubject: Urgent: verify your account\n\nSign 
 - Is RDS running?
 - RDS changes its password every 7 days, and the app reads it only at startup.
   Restart the service on each instance (`sudo systemctl restart phishing-detector`).
+
+Before a demo, check that the next change is not about to happen:
+
+```bash
+aws secretsmanager list-secrets --query 'SecretList[].[Name,NextRotationDate]' --output text
+```
+
+## Rehearse before the demo
+
+Do one full run (both stacks, a code change, destroy) a few days early. A new
+AWS account can have limits that only show up on the first `apply`, such as not
+being allowed to create a load balancer yet, and AWS Support needs time.
 
 ## Destroy
 
