@@ -1,0 +1,3 @@
+# Optional. Copy to terraform.tfvars (gitignored) to change the defaults.
+# region       = "us-east-1"
+# project_name = "phishing-detector"

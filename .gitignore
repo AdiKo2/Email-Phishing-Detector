@@ -1,3 +1,10 @@
 .env
-terraform/
+
+# Terraform: the code is committed; downloads, state and local values are not.
+.terraform/
 *.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
+crash.log
+crash.*.log

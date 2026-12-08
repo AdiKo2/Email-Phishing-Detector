@@ -1,0 +1,73 @@
+#!/bin/bash
+# First-boot setup of one app instance. Terraform fills in the $${...} values.
+# Output: /var/log/cloud-init-output.log
+# No secrets here: the app fetches them itself at startup.
+set -euxo pipefail
+
+APP_DIR=/opt/phishing-detector
+LOG_DIR=/var/log/phishing-detector
+
+# --- 1. Packages ------------------------------------------------------------
+dnf install -y python3.11 python3.11-pip amazon-cloudwatch-agent unzip
+
+# --- 2. Code from S3, using the instance role --------------------------------
+# A few retries, in case the new IAM role is not usable yet.
+for attempt in 1 2 3 4 5 6; do
+  aws s3 cp "s3://${bucket}/${zip_key}" /tmp/app.zip --region "${region}" && break
+  sleep 10
+done
+mkdir -p "$APP_DIR" "$LOG_DIR"
+unzip -o /tmp/app.zip -d "$APP_DIR"
+rm /tmp/app.zip
+
+# --- 3. Non-root user and virtual environment --------------------------------
+# The user can read the code but not change it (root owns the files).
+useradd --system --no-create-home --shell /sbin/nologin phishing
+
+python3.11 -m venv "$APP_DIR/venv"
+"$APP_DIR/venv/bin/pip" install --no-cache-dir -r "$APP_DIR/requirements.txt"
+
+# --- 4. The app as a systemd service -----------------------------------------
+# Only names and addresses go into the environment.
+cat > /etc/systemd/system/phishing-detector.service <<'UNIT'
+[Unit]
+Description=Email phishing detector
+Wants=network-online.target
+After=network-online.target
+# Never stop retrying, for example while the database is unreachable.
+StartLimitIntervalSec=0
+
+[Service]
+User=phishing
+WorkingDirectory=/opt/phishing-detector
+Environment=DB_HOST=${db_host}
+Environment=DB_PORT=${db_port}
+Environment=DB_NAME=${db_name}
+Environment=DB_SECRET_ARN=${db_secret_arn}
+Environment=RECIPIENT_HMAC_KEY_PARAM=${hmac_parameter_name}
+Environment=AWS_DEFAULT_REGION=${region}
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Keep-alive must be longer than the load balancer's idle timeout (60s).
+ExecStart=/opt/phishing-detector/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000 --timeout-keep-alive 65
+Restart=always
+RestartSec=5
+StandardOutput=append:/var/log/phishing-detector/app.log
+StandardError=append:/var/log/phishing-detector/app.log
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now phishing-detector
+
+# --- 5. CloudWatch agent: app log, memory and disk ---------------------------
+cat > /opt/aws/amazon-cloudwatch-agent/etc/phishing-detector.json <<'CONFIG'
+${cloudwatch_agent_cfg}
+CONFIG
+
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/phishing-detector.json

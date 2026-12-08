@@ -1,0 +1,2 @@
+# Optional. Copy to terraform.tfvars (gitignored).
+# alarm_email = "you@example.com"
