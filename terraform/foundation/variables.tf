@@ -2,9 +2,12 @@
 # so they are set here only.
 
 variable "region" {
-  description = "AWS region for both stacks."
+  # A free-plan AWS project can run EC2, RDS and the rest only in the one
+  # region chosen when the project was created (a service control policy
+  # blocks every other region). This account's project region is eu-north-1.
+  description = "AWS region for both stacks: the AWS project's own region."
   type        = string
-  default     = "us-east-1"
+  default     = "eu-north-1"
 }
 
 variable "project_name" {

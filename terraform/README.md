@@ -8,7 +8,7 @@ Two stacks, each with its own local state file:
 | `app/` | Load balancer, 2 instances (Auto Scaling Group), S3 code bucket, IAM role, logs, dashboard, alarms | Created for a session, destroyed after it |
 
 The commands below run from the repository root and assume the default region
-(`us-east-1`) and name (`phishing-detector`).
+(`eu-north-1`, the AWS project's region) and name (`phishing-detector`).
 
 ## Prerequisites
 
@@ -28,7 +28,7 @@ aws sts get-caller-identity
   below look in the wrong place, and an empty answer does not mean anything:
 
 ```bash
-aws configure set region us-east-1
+aws configure set region eu-north-1
 ```
 
 - A budget alert: Billing console, Budgets, with thresholds at $20 and $50.
