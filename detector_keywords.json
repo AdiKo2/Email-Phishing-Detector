@@ -48,13 +48,13 @@
     "whatsapp", "youtube"
   ],
   "trusted_domains": [
-    "amazon.com", "amazon.co.uk", "amazonaws.com", "asp.net", "apple.com", "docusign.com", "docusign.net", "dhl.com",
+    "amazon.com", "amazon.co.uk", "asp.net", "apple.com", "docusign.com", "docusign.net", "dhl.com",
     "dropbox.com", "facebook.com", "facebookmail.com", "fedex.com", "gmail.com",
-    "google.com", "google.co.il", "google.co.uk", "googlemail.com", "icloud.com",
+    "google.com", "google.co.il", "google.co.uk", "google.org", "google-analytics.com", "googlemail.com", "icloud.com",
     "instagram.com", "linkedin.com", "live.com", "microsoft.com", "microsoftonline.com",
     "netflix.com", "office.com", "office365.com", "outlook.com", "paypal.com",
     "paypal-communication.com", "cloud.microsoft", "whatsapp.com",
-    "youtu.be", "youtube.com"
+    "youtu.be", "youtube.com", "youtube-nocookie.com"
   ],
   "free_mail_domains": [
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com",
@@ -63,10 +63,6 @@
   "blocked_domains": [],
   "suspicious_tlds": ["click", "gq", "ml", "mov", "tk", "top", "xyz", "zip"],
   "url_shorteners": ["bit.ly", "goo.gl", "is.gd", "ow.ly", "t.co", "tinyurl.com"],
-  "multi_part_suffixes": [
-    "ac.il", "co.il", "gov.il", "org.il", "co.uk", "org.uk", "com.au", "com.br", "co.in", "co.jp",
-    "co.kr", "co.nz", "co.za", "com.ar", "com.hk", "com.mx", "com.sg", "com.tr"
-  ],
   "max_subdomains": 3,
 
   "attachment_extensions": {

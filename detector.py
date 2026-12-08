@@ -48,6 +48,7 @@ MAX_DETAIL_LENGTH = 300
 MAX_URL_LENGTH = 2048
 MAX_HEADER_LENGTH = 10_000
 MAX_SUBJECT_LENGTH = 1000
+MAX_REDIRECTS = 3
 
 Verdict = Literal["phishing", "suspicious", "clean"]
 Source = Literal["upload", "gmail"]
@@ -114,8 +115,7 @@ def never_seen(sender_domain: str) -> SenderReputationRow:
 
 REQUIRED_RULES = (
     "thresholds", "points", "brands", "trusted_domains", "free_mail_domains",
-    "blocked_domains", "suspicious_tlds", "url_shorteners", "multi_part_suffixes",
-    "max_subdomains", "attachment_extensions", "wording",
+    "blocked_domains", "suspicious_tlds", "url_shorteners", "max_subdomains", "attachment_extensions", "wording",
 )
 
 
@@ -147,9 +147,16 @@ def clean_text(text: str) -> str:
     return HIDDEN_CHARACTERS_RE.sub("", text)
 
 
+def usable_charset(name: Optional[str]) -> str:
+    # UTF-8 covers us-ascii; punycode and idna take minutes to decode large input.
+    if not name or name.lower() in ("us-ascii", "punycode", "idna"):
+        return "utf-8"
+    return name
+
+
 def decode_bytes(data: bytes, charset: Optional[str]) -> str:
     try:
-        return data.decode(charset or "utf-8", "replace")
+        return data.decode(usable_charset(charset), "replace")
     except (LookupError, ValueError):       # unknown or unusable charset name
         return data.decode("utf-8", "replace")
 
@@ -308,7 +315,12 @@ KNOWN_HEADERS = (
     "From", "To", "Subject", "Date", "Reply-To", "Content-Type", "MIME-Version", "Received",
     "Return-Path", "Message-ID", "Delivered-To",
 )
-URL_RE = re.compile(r"""(?:https?://|(?<![\w@./-])www\.)[^\s<>"']+""", re.IGNORECASE)
+# A URL in running text ends at spaces, quotes and typographic punctuation (curly quotes,
+# dashes, ellipsis, guillemets, CJK punctuation).
+_URL_END = (r"""\s<>"'`|\u00ab\u00bb\u2013\u2014\u2018\u2019\u201c\u201d\u2026"""
+            r"""\u3001\u3002\u300c-\u3011\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f""")
+URL_RE = re.compile(rf"(?:https?://|(?<![\w@./-])www\.)[^{_URL_END}]+", re.IGNORECASE)
+DECODED_ENCODINGS = ("base64", "quoted-printable", "uuencode", "x-uuencode")
 LOOKS_LIKE_HTML_RE = re.compile(r"<(?:html|body|div|table|a\s)", re.IGNORECASE)
 
 
@@ -459,13 +471,24 @@ def all_parts(message: Message):
         part = pending.pop()
         yield part
         if part.is_multipart():
-            pending.extend(reversed(part.get_payload()))
+            pending.extend(reversed(child_parts(part)))
+
+
+def child_parts(part: Message) -> list[Message]:
+    children = part.get_payload()
+    encoding = transfer_encoding(part)
+    if part.get_content_type() != "message/rfc822" or encoding not in DECODED_ENCODINGS:
+        return children
+    # The standard parser does not decode an encoded attached email, so do it here.
+    wrapper = Message()
+    wrapper["Content-Transfer-Encoding"] = encoding
+    wrapper.set_payload(str(children[0].get_payload()))
+    return [parse_message(clean_text(part_text(wrapper)).lstrip())[0]]
 
 
 def decode_quoted_printable(text: str, charset: Optional[str]) -> str:
     """Like get_payload(decode=True), but keeps non-ASCII characters typed in unencoded."""
-    if charset in (None, "us-ascii"):
-        charset = "utf-8"
+    charset = usable_charset(charset)
     try:
         data = text.encode(charset)
     except (LookupError, ValueError):
@@ -473,17 +496,24 @@ def decode_quoted_printable(text: str, charset: Optional[str]) -> str:
     return decode_bytes(quopri.decodestring(data), charset)
 
 
+def transfer_encoding(part: Message) -> str:
+    return str(part.get("Content-Transfer-Encoding", "")).strip().lower()
+
+
 def part_text(part: Message) -> str:
-    encoding = str(part.get("Content-Transfer-Encoding", "")).strip().lower()
+    encoding = transfer_encoding(part)
     if encoding == "quoted-printable":
         return decode_quoted_printable(str(part.get_payload()), part.get_content_charset())
-    if encoding in ("base64", "uuencode", "x-uuencode"):
+    if encoding in DECODED_ENCODINGS:
         data = part.get_payload(decode=True) or b""
         return decode_bytes(data, part.get_content_charset())
     return str(part.get_payload())      # already text; decoding again would damage it
 
 
 def attachment_name(part: Message) -> Optional[str]:
+    is_email = part.get_content_type() == "message/rfc822"
+    if is_email and not part.get_param("filename", header="content-disposition"):
+        return None             # often named after its subject, e.g. "Order at Amazon.com"
     name = part.get_filename()
     return one_line(decode_words(name)) if name else None
 
@@ -506,7 +536,10 @@ def parse_email(content: str) -> Email:
         if part.is_multipart() or not is_text:
             continue
         body = clean_text(part_text(part))
-        if part.get_content_type() == "text/html" or LOOKS_LIKE_HTML_RE.search(body):
+        # Mail clients show a declared text/plain part as text, tags and all.
+        may_be_html = not has_headers or part.get_content_maintype() == "multipart"
+        is_html = part.get_content_type() == "text/html"
+        if is_html or (may_be_html and LOOKS_LIKE_HTML_RE.search(body)):
             body, body_links = read_html(body)
         else:
             body_links = urls_in(body)
@@ -535,13 +568,15 @@ def is_listed(domain: str, listed: list[str]) -> bool:
     return any(domain == entry or domain.endswith("." + entry) for entry in listed)
 
 
-def registrable_domain(host: str, rules: dict) -> str:
+# Second levels that countries share between many owners: co.uk, com.tw, gov.il ...
+SHARED_SECOND_LEVELS = ("ac", "co", "com", "edu", "gov", "ne", "net", "or", "org")
+
+
+def registrable_domain(host: str) -> str:
     """'mail.google.co.uk' -> 'google.co.uk', 'a.b.google.com' -> 'google.com'."""
     labels = host.split(".")
-    for suffix in rules["multi_part_suffixes"]:
-        if host.endswith("." + suffix):
-            return ".".join(labels[-(suffix.count(".") + 2):])
-    return ".".join(labels[-2:])
+    shared = len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in SHARED_SECOND_LEVELS
+    return ".".join(labels[-3:] if shared else labels[-2:])
 
 
 def is_one_typo_apart(word: str, other: str) -> bool:
@@ -587,7 +622,7 @@ def imitated_brand(domain: str, rules: dict) -> Optional[str]:
     """The brand an untrusted domain pretends to be, e.g. paypa1-alerts.xyz -> paypal."""
     if is_listed(domain, rules["trusted_domains"]):
         return None
-    name = registrable_domain(domain, rules).split(".")[0]
+    name = registrable_domain(domain).split(".")[0]
     if name in rules["brands"] and is_country_domain(domain, rules):
         return None                                 # e.g. amazon.de
     for word in [name, *name.split("-")]:
@@ -637,23 +672,25 @@ def check_sender(display_name: str, address: Optional[str], rules: dict) -> list
     if has_suspicious_tld(domain, rules):
         add("sender_suspicious_tld", f"Sender domain has a high-risk ending: {domain}")
 
+    anyone_can_register = is_listed(domain, rules["free_mail_domains"])
+    if is_listed(domain, rules["trusted_domains"]) and not anyone_can_register:
+        return found        # e.g. Google Drive writes "jane@gmail.com (via Google Drive)"
+
     shown = ADDRESS_RE.search(display_name)
     if shown:
         shown_domain = shown.group().rpartition("@")[2].lower().strip(".'")
-        if registrable_domain(shown_domain, rules) != registrable_domain(domain, rules):
+        if registrable_domain(shown_domain) != registrable_domain(domain):
             add("sender_display_address",
                 f"Display name shows {shown.group()} but the sender is {address}")
 
-    anyone_can_register = is_listed(domain, rules["free_mail_domains"])
-    if anyone_can_register or not is_listed(domain, rules["trusted_domains"]):
-        words = re.findall(r"[a-z0-9]+", ADDRESS_RE.sub(" ", display_name).lower())
-        claimed = set(map(plain_letters, words))
-        if is_country_domain(domain, rules):        # amazon.de may call itself Amazon
-            claimed.discard(registrable_domain(domain, rules).split(".")[0])
-        named = [brand for brand in rules["brands"] if brand in claimed]
-        if named:
-            add("sender_display_brand",
-                f"Display name claims to be {named[0]} but the sender domain is {domain}")
+    claimed = set(map(plain_letters, re.findall(r"[a-z0-9]+",
+                                                ADDRESS_RE.sub(" ", display_name).lower())))
+    if is_country_domain(domain, rules):            # amazon.de may call itself Amazon
+        claimed.discard(registrable_domain(domain).split(".")[0])
+    named = [brand for brand in rules["brands"] if brand in claimed]
+    if named:
+        add("sender_display_brand",
+            f"Display name claims to be {named[0]} but the sender domain is {domain}")
     return found
 
 
@@ -695,7 +732,7 @@ def check_headers(email: Email, sender: Optional[str], reply_to: Optional[str],
         add("header_missing_sender", "No usable sender address in the From header")
     if sender and reply_to:
         sender_domain, reply_domain = domain_of(sender), domain_of(reply_to)
-        if registrable_domain(sender_domain, rules) != registrable_domain(reply_domain, rules):
+        if registrable_domain(sender_domain) != registrable_domain(reply_domain):
             add("header_reply_to",
                 f"Reply-To goes to {reply_domain}, not to the sender domain {sender_domain}")
 
@@ -712,6 +749,7 @@ def check_headers(email: Email, sender: Optional[str], reply_to: Optional[str],
 
 
 SCRIPT_SCHEMES = ("javascript:", "data:", "vbscript:")
+DOES_NOTHING_RE = re.compile(r"javascript:\s*(?:void\s*\(?\s*0\s*\)?)?\s*;?", re.IGNORECASE)
 WEB_LINK_RE = re.compile(r"(https?:|//|www\.)", re.IGNORECASE)
 # Link text that is itself a web address, e.g. "https://www.paypal.com/login".
 SHOWN_ADDRESS_RE = re.compile(
@@ -789,7 +827,7 @@ def shown_domain_mismatch(link: Link, host: str, rules: dict) -> Optional[str]:
     prefix, shown = match.group(1), match.group(2).lower()
     if not prefix and shown.rsplit(".", 1)[-1] not in BARE_ADDRESS_ENDINGS:
         return None
-    if registrable_domain(shown, rules) == registrable_domain(host, rules):
+    if registrable_domain(shown) == registrable_domain(host):
         return None
     trusted = rules["trusted_domains"]
     if is_listed(shown, trusted) and is_listed(host, trusted):     # e.g. youtube.com -> youtu.be
@@ -797,15 +835,23 @@ def shown_domain_mismatch(link: Link, host: str, rules: dict) -> Optional[str]:
     return shown
 
 
-def unwrap_redirect(link: Link, rules: dict) -> Link:
-    """For a redirect through a trusted site (Safe Links, google.com/url), the real target."""
-    parts = split_url(link.url) if WEB_LINK_RE.match(link.url) else None
+def redirect_target(url: str, rules: dict) -> Optional[str]:
+    """The destination named by a redirect through a trusted site (Safe Links, google.com/url)."""
+    parts = split_url(url) if WEB_LINK_RE.match(url) else None
     if parts is None or not is_listed(host_of(parts), rules["trusted_domains"]):
-        return link
+        return None
     for name, value in parse_qsl(parts.query):
         if name.lower() in REDIRECT_PARAMETERS and value.lower().startswith(("http:", "https:")):
-            return Link(value, link.shown_text)
-    return link
+            return value
+    return None
+
+
+def unwrap_redirect(link: Link, rules: dict) -> Link:
+    """The link with its real target. Redirects can be chained, so follow a few."""
+    url = link.url
+    for _ in range(MAX_REDIRECTS):
+        url = redirect_target(url, rules) or url
+    return Link(url, link.shown_text)
 
 
 def check_web_link(link: Link, parts: SplitResult, rules: dict) -> list[Finding]:
@@ -841,7 +887,7 @@ def check_web_link(link: Link, parts: SplitResult, rules: dict) -> list[Finding]
     if is_listed(host, rules["url_shorteners"]):
         add("link_shortener", "Shortened link hides the destination")
 
-    base = registrable_domain(host, rules)
+    base = registrable_domain(host)
     subdomains = host[:-len(base)].rstrip(".")
     if subdomains and subdomains.count(".") + 1 > rules["max_subdomains"]:
         add("link_many_subdomains", "Link has unusually many subdomains")
@@ -859,6 +905,8 @@ def check_links(links: list[Link], rules: dict) -> tuple[list[Finding], bool]:
     has_untrusted_link = False
     for link in dict.fromkeys(links):               # unique, in order
         link = unwrap_redirect(link, rules)
+        if DOES_NOTHING_RE.fullmatch(link.url):
+            continue
         if link.url.lower().startswith(SCRIPT_SCHEMES):
             scheme = link.url.split(":", 1)[0].lower()
             found.append(finding("link", "link_script_or_data",

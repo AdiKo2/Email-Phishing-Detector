@@ -323,7 +323,7 @@ class ParsingEdgeTest(unittest.TestCase):
         self.assertEqual(details(self.html(html), "link"), [])
 
     def test_more_brand_country_domains(self):
-        for domain in ("amazon.co.za", "amazon.com.mx", "amazon.de", "amazonaws.com"):
+        for domain in ("amazon.co.za", "amazon.com.mx", "amazon.de"):
             result = scan(email_text(f"https://www.{domain}/x", sender=f"Amazon <a@{domain}>"))
             self.assertEqual(result["scan"]["risk_score"], 0, (domain, details(result)))
         result = scan(email_text("hi", sender="PayPal <a@amazon.de>"))
@@ -360,6 +360,71 @@ class ParsingEdgeTest(unittest.TestCase):
         result = scan("From: b@c.example\nSubject: " + "=?a?q?b?= " * 80000 + "\n\nhi")
         self.assertLess(time.perf_counter() - started, 4)
         self.assertLessEqual(len(result["scan"]["subject"]), 1000)
+
+
+class MailClientBehaviourTest(unittest.TestCase):
+    def html(self, body):
+        return scan(email_text(body, extra="Content-Type: text/html\n"))
+
+    def test_typographic_punctuation_ends_a_url(self):
+        for ending in ('\u201d.', "\u2026", "\u2014let", "\u00bb", "\u3002", "`", "|more"):
+            result = scan(email_text(f"Manage at \u201chttps://www.paypal.com{ending}"))
+            self.assertEqual(details(result, "link"), [], ending)
+
+    def test_plain_text_part_is_not_read_as_html(self):
+        for opening in ("<div><style>", "<div><!--", "the <table> tag <"):
+            text = email_text(f"{opening}\nyour password http://10.0.0.1/login>",
+                              extra="Content-Type: text/plain\n")
+            result = scan(text)
+            self.assertTrue(found(result, "wording", "password"), opening)
+            self.assertTrue(found(result, "link", "IP"), opening)
+
+    def test_hosting_anyone_can_use_is_not_trusted(self):
+        result = scan(email_text("http://ec2-1-2-3-4.compute-1.amazonaws.com:8080/login"))
+        self.assertTrue(found(result, "link", "port"))
+
+    def test_country_suffixes_and_brand_owned_domains(self):
+        for host in ("google.com.tw", "amazon.com.cn", "google.co.id", "google.com.ua",
+                     "www.youtube-nocookie.com", "www.google-analytics.com", "www.google.org"):
+            self.assertEqual(details(scan(email_text(f"https://{host}/x")), "link"), [], host)
+        result = scan(email_text("hi", sender="a@bank.com.cn", extra="Reply-To: x@evil.com.cn\n"))
+        self.assertTrue(found(result, "header", "reply-to"))
+
+    def test_trusted_sender_may_show_another_address(self):
+        for sender in ('"jane@gmail.com (via Google Drive)" <drive-noreply@google.com>',
+                       '"bob@acme.example via DocuSign" <dse@docusign.net>'):
+            self.assertEqual(details(scan(email_text("hi", sender=sender)), "sender"), [], sender)
+
+    def test_chained_redirects(self):
+        inner = "https%3A%2F%2Fwww.google.com%2Furl%3Fq%3Dhttp%253A%252F%252F10.0.0.1%252Flogin"
+        result = self.html(f'<a href="https://x.safelinks.protection.outlook.com/?url={inner}">a</a>')
+        self.assertTrue(found(result, "link", "IP-based URL: http://10.0.0.1/login"))
+
+    def test_encoded_attached_email_is_decoded(self):
+        attached = b"From: x@evil.example\nSubject: s\n\nyour password http://10.0.0.1/"
+        text = email_text(base64.b64encode(attached).decode(),
+                          extra="Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n")
+        result = scan(text)
+        self.assertTrue(found(result, "wording", "password"))
+        self.assertTrue(found(result, "link", "IP"))
+
+    def test_do_nothing_script_link(self):
+        for href in ("javascript:void(0)", "javascript:;", "JavaScript: void(0);"):
+            self.assertEqual(details(self.html(f'<a href="{href}">Close</a>'), "link"), [], href)
+
+    def test_punycode_charset_is_fast(self):
+        body = base64.b64encode(b"aaaaaaaaaa-" + b"ba" * 500_000).decode()
+        for encoding, payload in (("base64", body), ("quoted-printable", "ab" * 500_000)):
+            extra = (f"Content-Type: text/plain; charset=punycode\n"
+                     f"Content-Transfer-Encoding: {encoding}\n")
+            started = time.perf_counter()
+            scan(email_text(payload, extra=extra))
+            self.assertLess(time.perf_counter() - started, 3, encoding)
+
+    def test_attached_email_named_after_its_subject(self):
+        text = email_text("From: a@b.example\n\nhi",
+                          extra='Content-Type: message/rfc822; name="Your order at Amazon.com"\n')
+        self.assertEqual(details(scan(text), "attachment"), [])
 
 
 class AttachmentTest(unittest.TestCase):
