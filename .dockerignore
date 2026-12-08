@@ -1,6 +1,10 @@
+# Keep secrets, tests, samples and other checkouts out of the image.
 .git
-tests
-terraform
+.claude
 .env
-__pycache__
+**/.env
+**/__pycache__
+tests
+samples
+terraform
 *.tfstate

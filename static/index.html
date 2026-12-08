@@ -11,8 +11,8 @@
     table { border-collapse: collapse; margin: 0.5rem 0 1.5rem; font-size: 0.9rem; background: #fff; color: #222; }
     th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: left; }
     th { background: #f3f3f3; }
-    #error { color: #b00020; }
-    #error:not(:empty) { background: #fff; padding: 6px 10px; display: inline-block; }
+    .error { color: #b00020; }
+    .error:not(:empty) { background: #fff; padding: 6px 10px; display: inline-block; }
   </style>
 </head>
 <body>
@@ -21,8 +21,10 @@
     <input type="file" id="file" accept=".txt,.eml,text/plain" required>
     <button type="submit">Analyze</button>
   </form>
-  <p id="error"></p>
+  <p id="error" class="error"></p>
   <div id="results"></div>
+  <p id="history-error" class="error"></p>
+  <div id="history"></div>
 
   <script>
     function renderTable(name, rows) {
@@ -44,32 +46,57 @@
         for (const value of Object.values(row)) {
           const td = tr.insertCell();
           td.textContent = value === null ? "NULL" : value;
-          if (value === null) td.className = "null";
         }
       }
       section.appendChild(table);
       return section;
     }
 
+    // Error pages from a load balancer are not JSON, and FastAPI's 422 detail is a list.
+    async function requestJson(url, options) {
+      const response = await fetch(url, options);
+      const data = await response.json().catch(() => null);
+      if (response.ok && data !== null) return data;
+      const detail = data && typeof data.detail === "string" ? data.detail : null;
+      throw new Error(detail || `Request failed (HTTP ${response.status}).`);
+    }
+
+    async function showRecentScans() {
+      const error = document.getElementById("history-error");
+      try {
+        const scans = await requestJson("/scans");
+        document.getElementById("history").replaceChildren(renderTable("recent scans", scans));
+        error.textContent = "";
+      } catch (exc) {
+        error.textContent = `Could not load recent scans: ${exc.message}`;
+      }
+    }
+
     document.getElementById("form").addEventListener("submit", async (event) => {
       event.preventDefault();
+      const button = event.target.querySelector("button");
       const error = document.getElementById("error");
       const results = document.getElementById("results");
       error.textContent = "";
       results.replaceChildren();
+      button.disabled = true;
 
       const body = new FormData();
       body.append("file", document.getElementById("file").files[0]);
-      const response = await fetch("/analyze", { method: "POST", body });
-      const data = await response.json();
-      if (!response.ok) {
-        error.textContent = data.detail || "Something went wrong.";
-        return;
+      try {
+        const data = await requestJson("/analyze", { method: "POST", body });
+        const summary = document.createElement("h2");
+        summary.textContent = `Verdict: ${data.scan.verdict} (risk score ${data.scan.risk_score}/100)`;
+        results.append(summary, renderTable("indicators", data.indicators));
+        await showRecentScans();
+      } catch (exc) {
+        error.textContent = exc.message;
+      } finally {
+        button.disabled = false;
       }
-      const summary = document.createElement("h2");
-      summary.textContent = `Verdict: ${data.scan.verdict} (risk score ${data.scan.risk_score}/100)`;
-      results.append(summary, renderTable("indicators", data.indicators));
     });
+
+    showRecentScans();
   </script>
 </body>
 </html>
