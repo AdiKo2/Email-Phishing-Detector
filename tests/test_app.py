@@ -452,7 +452,8 @@ class DatabaseTest(unittest.TestCase):
 
     def test_save_without_indicators_or_sender(self):
         app.apply_schema(self.settings)
-        saved = app.save_scan(self.settings, self.result("just some words"))
+        result = replace(self.result("just some words"), indicators=[])
+        saved = app.save_scan(self.settings, result)
         self.assertEqual(saved.indicators, [])
         self.assertIsNone(saved.sender_reputation)
         self.assertEqual(self.count("scans"), 1)
