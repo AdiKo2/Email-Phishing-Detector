@@ -260,6 +260,21 @@ class HttpTest(unittest.TestCase):
     def test_missing_file_field_gets_422(self):
         self.assertEqual(self.request("POST", "/analyze")[0], 422)
 
+    def test_a_file_one_byte_over_the_limit_gets_413(self):
+        status, body = self.upload(b"a" * (app.MAX_FILE_BYTES + 1))
+        self.assertEqual(status, 413, body)
+        self.assertEqual(self.saved, [])
+
+    def test_urlencoded_body_is_refused_without_being_parsed(self):
+        # The spellings Starlette would parse; the guard uses the same header parser.
+        for content_type in ("application/x-www-form-urlencoded",
+                             "application/x-www-form-urlencoded; charset=utf-8",
+                             "Application/X-WWW-Form-Urlencoded"):
+            with self.subTest(content_type):
+                status, raw = self.request("POST", "/analyze", b"a&" * 1000,
+                                           {"Content-Type": content_type})
+                self.assertEqual(status, 415, raw)
+
     def test_oversized_upload_gets_413_with_or_without_content_length(self):
         data = b"a " * (app.MAX_BODY_BYTES // 2 + 1000)
         for chunked in (False, True):
@@ -395,6 +410,15 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(second.sender_reputation.times_flagged, 1)
         stored = app.read_sender_reputation(self.settings, "evil-sender.example")
         self.assertEqual(stored, second.sender_reputation)
+
+    def test_many_indicators_and_awkward_text_are_stored_as_given(self):
+        app.apply_schema(self.settings)
+        result = self.result()
+        detail = "tab\there, newline\nhere, back\\slash \\N, \u05e9\u05dc\u05d5\u05dd"
+        many = [replace(result.indicators[0], detail=detail)] * 5000
+        saved = app.save_scan(self.settings, replace(result, indicators=many))
+        self.assertEqual(len(saved.indicators), 5000)
+        self.assertEqual({i.detail for i in saved.indicators}, {detail})
 
     def test_save_without_indicators_or_sender(self):
         app.apply_schema(self.settings)

@@ -23,6 +23,8 @@ import psycopg
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from psycopg.rows import dict_row
+from python_multipart.multipart import parse_options_header
+from starlette.datastructures import Headers
 from starlette.formparsers import MultiPartParser
 
 import detector
@@ -31,8 +33,9 @@ BASE_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = BASE_DIR / "schema.sql"
 INDEX_PATH = BASE_DIR / "static" / "index.html"
 
-# A 5 MB email, plus room for the multipart framing around it.
-MAX_BODY_BYTES = 5 * 1024 * 1024 + 64 * 1024
+MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_BODY_BYTES = MAX_FILE_BYTES + 64 * 1024  # the file plus its multipart framing
+TOO_LARGE_MESSAGE = "The file is too large (the limit is 5 MB)."
 RECENT_SCANS_LIMIT = 20
 
 logger = logging.getLogger("uvicorn.error")
@@ -231,12 +234,12 @@ def insert_scan(conn: psycopg.Connection, scan: detector.ScanRow) -> int:
 def insert_indicators(
     conn: psycopg.Connection, scan_id: int, indicators: list[detector.ScanIndicatorRow]
 ) -> list[detector.ScanIndicatorRow]:
-    # executemany sends the rows in one batch; a long email can have many.
-    conn.cursor().executemany(
-        "INSERT INTO scan_indicators (scan_id, type, severity, points, detail) "
-        "VALUES (%s, %s, %s, %s, %s)",
-        [(scan_id, i.type, i.severity, i.points, i.detail) for i in indicators],
-    )
+    # COPY streams the rows. A long email can produce hundreds of thousands, and
+    # sending that many INSERTs with executemany can deadlock the connection.
+    copy_sql = "COPY scan_indicators (scan_id, type, severity, points, detail) FROM STDIN"
+    with conn.cursor().copy(copy_sql) as copy:
+        for i in indicators:
+            copy.write_row((scan_id, i.type, i.severity, i.points, i.detail))
     rows = conn.execute(
         "SELECT id, scan_id, type, severity, points, detail FROM scan_indicators "
         "WHERE scan_id = %s ORDER BY id",
@@ -344,8 +347,8 @@ def scan_email(settings: Settings, text: str) -> detector.ScanResult:
 # ===========================================================================
 
 
-class UploadSizeLimit:
-    """Stop reading a request body once it is too big, before it is all buffered."""
+class UploadGuard:
+    """Refuse request bodies before FastAPI's form parser gets hold of them."""
 
     def __init__(self, app, max_bytes: int):
         self.app = app
@@ -355,14 +358,24 @@ class UploadSizeLimit:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+
+        # A large urlencoded form takes seconds to parse on the event loop, which
+        # stalls every request, /health included. Uploads are multipart anyway.
+        content_type, _ = parse_options_header(Headers(scope=scope).get("content-type"))
+        if content_type == b"application/x-www-form-urlencoded":
+            refusal = JSONResponse({"detail": "Send a multipart file upload."}, status_code=415)
+            await refusal(scope, receive, send)
+            return
+
         received = 0
 
         async def counting_receive():
+            # Stops an oversized body while it arrives, before it is all buffered.
             nonlocal received
             message = await receive()
             received += len(message.get("body", b""))
             if received > self.max_bytes:
-                raise HTTPException(413, "The file is too large (the limit is 5 MB).")
+                raise HTTPException(413, TOO_LARGE_MESSAGE)
             return message
 
         await self.app(scope, counting_receive, send)
@@ -383,7 +396,7 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
-app.add_middleware(UploadSizeLimit, max_bytes=MAX_BODY_BYTES)
+app.add_middleware(UploadGuard, max_bytes=MAX_BODY_BYTES)
 # Starlette moves uploads over 1 MB to a temp file. The raw email must never be
 # written to disk, so keep every accepted upload in memory.
 MultiPartParser.max_file_size = MAX_BODY_BYTES
@@ -402,8 +415,11 @@ def handle_database_error(request: Request, exc: psycopg.Error) -> JSONResponse:
 
 
 def read_email_text(upload: UploadFile) -> str:
+    data = upload.file.read()
+    if len(data) > MAX_FILE_BYTES:
+        raise HTTPException(413, TOO_LARGE_MESSAGE)
     try:
-        text = upload.file.read().decode("utf-8-sig")
+        text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise HTTPException(400, "The file is not UTF-8 text.") from None
     if "\x00" in text:  # a binary file; PostgreSQL cannot store NUL either
