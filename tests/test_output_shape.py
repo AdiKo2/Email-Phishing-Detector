@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import cli  # noqa: E402
-from detector import DEFAULT_CONFIG, DEFAULT_KEYWORDS, analyze_text  # noqa: E402
+from detector import analyze, never_seen  # noqa: E402
 
 SCAN_COLUMNS = [
     "id", "created_at", "sender_address", "sender_domain", "reply_to", "subject",
@@ -25,13 +25,13 @@ REPUTATION_COLUMNS = ["sender_domain", "times_seen", "times_flagged", "first_see
 SAMPLE = (ROOT / "samples" / "phishing.eml").read_text(encoding="utf-8")
 
 
-def scan(text):
-    return asdict(analyze_text(text, DEFAULT_CONFIG, DEFAULT_KEYWORDS, b"test-key"))
+def scan(text, **options):
+    return asdict(analyze(text, b"test-key", **options))
 
 
 class OutputShapeTest(unittest.TestCase):
     def test_top_level_and_column_names(self):
-        result = scan(SAMPLE)
+        result = scan(SAMPLE, history=never_seen("paypa1-alerts.xyz"))
         self.assertEqual(list(result), ["scan", "indicators", "sender_reputation"])
         self.assertEqual(list(result["scan"]), SCAN_COLUMNS)
         self.assertEqual(list(result["sender_reputation"]), REPUTATION_COLUMNS)

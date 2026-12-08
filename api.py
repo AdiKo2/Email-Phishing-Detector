@@ -10,7 +10,7 @@ import uvicorn
 
 import config
 import db
-from detector import DEFAULT_DETECTOR_DATA, ScanResult, analyze_text, load_json_file
+from detector import ScanResult, analyze, load_rules, never_seen, sender_domain_of
 
 # Log scan ids only: never email addresses, subjects or content.
 logger = logging.getLogger("uvicorn.error")
@@ -26,13 +26,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Email Phishing Detector", lifespan=lifespan)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-detector_data = load_json_file(
-    path_arg=None,
-    env_path=config.get_keywords_file(),
-    filename="detector_keywords.json",
-    default=DEFAULT_DETECTOR_DATA,
-    label="detector keywords",
-)
+rules = load_rules(config.get_keywords_file())
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -68,17 +62,11 @@ async def analyze_upload(file: UploadFile, request: Request) -> ScanResult:
         ) from exc
 
     # Analyzed in memory: the raw email must not be written to disk.
-    # Cheap pre-parse of the sender domain so reputation can be read before analysis.
-    sender_domain = analyze_text(content, {}, {}, hmac_key).scan.sender_domain
-    reputation = db.get_sender_reputation(sender_domain)
-    result = analyze_text(
-        content,
-        detector_data.get("domains", {}),
-        detector_data.get("keywords", {}),
-        hmac_key,
-        reputation=reputation,
-        history_checked=True,
-    )
+    sender_domain = sender_domain_of(content)
+    history = None
+    if sender_domain:
+        history = db.get_sender_reputation(sender_domain) or never_seen(sender_domain)
+    result = analyze(content, hmac_key, history=history, rules=rules)
     saved = db.save_scan(result)
     logger.info("scan saved id=%s", saved.scan.id)
     return saved

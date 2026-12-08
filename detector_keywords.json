@@ -1,11 +1,114 @@
 {
-  "trusted_domains" : [
-    "google.com",
-    "facebook.com",
-    "youtube.com",
-    "linkedin.com",
-    "whatsapp.com",
-    "support.google.com",
-    "gmail.com"
-  ]
+  "thresholds": {"suspicious": 25, "phishing": 60},
+
+  "points": {
+    "link_blocked_domain": 60,
+    "link_ip_address": 30,
+    "link_userinfo": 30,
+    "link_lookalike": 35,
+    "link_text_mismatch": 35,
+    "link_brand_in_subdomain": 30,
+    "link_script_or_data": 30,
+    "link_punycode": 20,
+    "link_suspicious_tld": 15,
+    "link_shortener": 10,
+    "link_many_subdomains": 10,
+    "link_odd_port": 10,
+    "link_plain_http": 5,
+
+    "sender_blocked_domain": 60,
+    "sender_lookalike": 35,
+    "sender_display_address": 30,
+    "sender_display_brand": 25,
+    "sender_punycode": 20,
+    "sender_suspicious_tld": 15,
+
+    "header_auth_failed": 30,
+    "header_reply_to": 15,
+    "header_missing_sender": 10,
+    "header_date_future": 10,
+    "header_date_old": 10,
+
+    "attachment_disguised": 70,
+    "attachment_executable": 60,
+    "attachment_macro": 40,
+    "attachment_web_page": 30,
+    "attachment_archive": 15,
+
+    "wording_with_link": 15,
+
+    "history_mostly_flagged": 15,
+    "history_sometimes_flagged": 5
+  },
+
+  "brands": [
+    "amazon", "apple", "docusign", "dhl", "dropbox", "facebook", "fedex", "gmail", "google",
+    "icloud", "instagram", "linkedin", "microsoft", "netflix", "outlook", "paypal",
+    "whatsapp", "youtube"
+  ],
+  "trusted_domains": [
+    "amazon.com", "amazon.co.uk", "apple.com", "docusign.com", "docusign.net", "dhl.com",
+    "dropbox.com", "facebook.com", "facebookmail.com", "fedex.com", "gmail.com",
+    "google.com", "google.co.il", "google.co.uk", "googlemail.com", "icloud.com",
+    "instagram.com", "linkedin.com", "live.com", "microsoft.com", "microsoftonline.com",
+    "netflix.com", "office.com", "outlook.com", "paypal.com", "whatsapp.com",
+    "youtu.be", "youtube.com"
+  ],
+  "free_mail_domains": [
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com",
+    "icloud.com", "aol.com", "proton.me", "protonmail.com"
+  ],
+  "blocked_domains": [],
+  "suspicious_tlds": ["click", "gq", "ml", "mov", "tk", "top", "xyz", "zip"],
+  "url_shorteners": ["bit.ly", "goo.gl", "is.gd", "ow.ly", "t.co", "tinyurl.com"],
+  "multi_part_suffixes": [
+    "ac.il", "co.il", "gov.il", "org.il", "co.uk", "org.uk", "com.au", "com.br", "co.in", "co.jp"
+  ],
+  "max_subdomains": 3,
+
+  "attachment_extensions": {
+    "executable": [
+      "apk", "bat", "cmd", "com", "cpl", "exe", "hta", "img", "iso", "jar", "js", "jse",
+      "lnk", "msi", "pif", "ps1", "reg", "scr", "vbe", "vbs", "wsf"
+    ],
+    "macro": ["docm", "pptm", "xlsm"],
+    "web_page": ["htm", "html", "shtml", "svg"],
+    "archive": ["7z", "gz", "rar", "zip"],
+    "decoy": ["csv", "doc", "docx", "jpeg", "jpg", "pdf", "png", "ppt", "pptx", "txt", "xls", "xlsx"]
+  },
+
+  "wording": {
+    "urgency": {
+      "points": 8,
+      "max_hits": 2,
+      "phrases": [
+        "urgent", "immediately", "action required", "within 24 hours",
+        "as soon as possible", "final notice"
+      ]
+    },
+    "threats": {
+      "points": 12,
+      "max_hits": 2,
+      "phrases": [
+        "account will be suspended", "account has been suspended", "account will be closed",
+        "account has been locked", "suspicious activity", "unusual sign-in", "legal action"
+      ]
+    },
+    "credentials": {
+      "points": 12,
+      "max_hits": 2,
+      "phrases": [
+        "verify your account", "confirm your identity", "verify your identity", "password",
+        "log in to your account", "sign in to your account", "update your payment"
+      ]
+    },
+    "money": {
+      "points": 10,
+      "max_hits": 2,
+      "phrases": [
+        "wire transfer", "gift card", "gift cards", "you have won", "claim your prize",
+        "bitcoin", "overdue invoice"
+      ]
+    }
+  }
 }
