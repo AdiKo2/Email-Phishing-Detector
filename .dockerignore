@@ -1,0 +1,6 @@
+.git
+tests
+terraform
+.env
+__pycache__
+*.tfstate

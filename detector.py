@@ -10,7 +10,6 @@ import ipaddress
 import difflib
 import hashlib
 import hmac
-import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -60,9 +59,12 @@ RECIPIENT_LINE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-# Placeholders until the app runs on AWS and writes to RDS. The real HMAC key
-# comes from SSM Parameter Store, the instance ID from IMDSv2, the IDs from the DB.
-PLACEHOLDER_HMAC_KEY = secrets.token_bytes(32)
+# Placeholders until the app runs on AWS. The instance ID will come from IMDSv2;
+# the real ids are assigned by the DB (api.py/db.py replace the placeholder ids).
+# HMAC key: RECIPIENT_HMAC_KEY env var (in AWS, injected from SSM Parameter Store).
+# The fallback is a fixed DEV-ONLY value so local runs work; never rely on it in production.
+DEV_ONLY_HMAC_KEY = b"dev-only-insecure-recipient-hmac-key"
+RECIPIENT_HMAC_KEY = os.getenv("RECIPIENT_HMAC_KEY", "").encode("utf-8") or DEV_ONLY_HMAC_KEY
 PLACEHOLDER_INSTANCE_ID = "i-0000000000000000"
 PLACEHOLDER_ID = 1
 
@@ -326,8 +328,15 @@ def severity_for(points: int) -> Severity:
 
 
 def analyze_text(content: str, domain_config: dict, keywords_config: dict,
-                 source: Source = "upload") -> ScanResult:
-    """Analyze one email held in memory. Nothing is written anywhere."""
+                 source: Source = "upload",
+                 reputation: Optional[SenderReputationRow] = None,
+                 history_checked: bool = False) -> ScanResult:
+    """Analyze one email held in memory. Nothing is written anywhere.
+
+    The caller (api.py) may pass the sender's stored reputation and set
+    history_checked=True; the detector then adds a `history` indicator.
+    Without history_checked (the CLI) no history indicator is added.
+    """
     started = time.perf_counter()
     created_at = datetime.now(timezone.utc).isoformat()
     content = content.lstrip("\ufeff\r\n")
@@ -367,6 +376,20 @@ def analyze_text(content: str, domain_config: dict, keywords_config: dict,
             keyword_score += combo_bonus
             add_indicator("wording", combo_bonus, "credentials wording together with a link")
 
+    # 2b. History (placeholder logic): prior scans of this sender domain from the caller.
+    sender_for_history = first_address(message, "From")
+    if history_checked and sender_for_history and sender_for_history not in recipients:
+        if reputation is None:
+            add_indicator("history", 0, "first time this sender domain is seen")
+        elif reputation.times_flagged > 0:
+            history_points = min(3, reputation.times_flagged)
+            add_indicator("history", history_points,
+                          f"sender domain flagged as phishing {reputation.times_flagged} "
+                          f"of {reputation.times_seen} earlier scans")
+            keyword_score += history_points
+        else:
+            add_indicator("history", 0, f"sender domain seen {reputation.times_seen} earlier scans, never flagged")
+
     # 3. Final score and verdict (placeholder scaling to 0-100)
     total_score = max_link_score + keyword_score
     risk_score = max(0, min(100, total_score * 10))
@@ -386,7 +409,7 @@ def analyze_text(content: str, domain_config: dict, keywords_config: dict,
     recipient_domain = recipient_hash = None
     if recipient:
         recipient_domain = recipient.rpartition("@")[2]
-        recipient_hash = hmac.new(PLACEHOLDER_HMAC_KEY, recipient.encode("utf-8", "replace"),
+        recipient_hash = hmac.new(RECIPIENT_HMAC_KEY, recipient.encode("utf-8", "replace"),
                                   hashlib.sha256).hexdigest()
 
     scan = ScanRow(
@@ -406,13 +429,16 @@ def analyze_text(content: str, domain_config: dict, keywords_config: dict,
         duration_ms=int((time.perf_counter() - started) * 1000),
     )
 
-    # Placeholder: as if this were the first scan ever seen from this domain.
-    reputation = None
+    # Projected reputation after this scan; db.save_scan returns the stored row.
+    new_reputation = None
     if sender_domain:
-        reputation = SenderReputationRow(sender_domain, 1, int(verdict == "phishing"),
-                                         created_at, created_at)
+        seen = reputation.times_seen if reputation else 0
+        flagged = reputation.times_flagged if reputation else 0
+        new_reputation = SenderReputationRow(
+            sender_domain, seen + 1, flagged + int(verdict == "phishing"),
+            reputation.first_seen if reputation else created_at, created_at)
 
-    return ScanResult(scan, indicators, reputation)
+    return ScanResult(scan, indicators, new_reputation)
 
 
 def analyze_file(file_path: str, domain_config: dict, keywords_config: dict) -> Optional[ScanResult]:
