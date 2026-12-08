@@ -24,6 +24,13 @@ The commands below run from the repository root and assume the default region
 aws sts get-caller-identity
 ```
 
+- The CLI's default region must be the one you deploy to. Otherwise the commands
+  below look in the wrong place, and an empty answer does not mean anything:
+
+```bash
+aws configure set region us-east-1
+```
+
 - A budget alert: Billing console, Budgets, with thresholds at $20 and $50.
 
 ## Deploy
@@ -62,7 +69,7 @@ aws rds wait db-instance-available --db-instance-identifier phishing-detector-db
 ### What to expect while the instances boot
 
 Each instance installs Python, downloads the code and installs the packages.
-For 2-4 minutes after `apply` finishes, the URL answers **503** and the
+For 2-4 minutes after `apply` finishes, the URL answers **502 or 503** and the
 unhealthy-hosts alarm may fire once. Then:
 
 ```bash
