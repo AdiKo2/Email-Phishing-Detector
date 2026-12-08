@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import socket
+import time
 import traceback
 import urllib.request
 from contextlib import asynccontextmanager
@@ -30,7 +31,8 @@ BASE_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = BASE_DIR / "schema.sql"
 INDEX_PATH = BASE_DIR / "static" / "index.html"
 
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+# A 5 MB email, plus room for the multipart framing around it.
+MAX_BODY_BYTES = 5 * 1024 * 1024 + 64 * 1024
 RECENT_SCANS_LIMIT = 20
 
 logger = logging.getLogger("uvicorn.error")
@@ -325,10 +327,16 @@ def run_detector(text: str, hmac_key: bytes, load_history: HistoryLoader) -> det
 
 def scan_email(settings: Settings, text: str) -> detector.ScanResult:
     """Analyze one email and store the result. The email itself is never stored."""
+    started = time.perf_counter()
     result = run_detector(text, settings.hmac_key, partial(read_sender_reputation, settings))
-    # The detector has no AWS access, so the instance ID is filled in here.
-    result = replace(result, scan=replace(result.scan, served_by=settings.served_by))
-    return save_scan(settings, result)
+    # Two fields only the web side knows: which instance this is (the detector has
+    # no AWS access), and the full time including the history lookup.
+    scan = replace(
+        result.scan,
+        served_by=settings.served_by,
+        duration_ms=round((time.perf_counter() - started) * 1000),
+    )
+    return save_scan(settings, replace(result, scan=scan))
 
 
 # ===========================================================================
@@ -375,17 +383,20 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
-app.add_middleware(UploadSizeLimit, max_bytes=MAX_UPLOAD_BYTES)
+app.add_middleware(UploadSizeLimit, max_bytes=MAX_BODY_BYTES)
 # Starlette moves uploads over 1 MB to a temp file. The raw email must never be
 # written to disk, so keep every accepted upload in memory.
-MultiPartParser.max_file_size = MAX_UPLOAD_BYTES
+MultiPartParser.max_file_size = MAX_BODY_BYTES
 
 
 @app.exception_handler(psycopg.Error)
 def handle_database_error(request: Request, exc: psycopg.Error) -> JSONResponse:
     # Log the type and code only: database messages can quote stored values.
     logger.error("database error: %s (sqlstate %s)", type(exc).__name__, exc.sqlstate)
-    if isinstance(exc, psycopg.OperationalError):
+    # psycopg also calls "program limit exceeded" (class 54) an OperationalError,
+    # but that means one value was too big, not that the database is down.
+    too_big = (exc.sqlstate or "").startswith("54")
+    if isinstance(exc, psycopg.OperationalError) and not too_big:
         return JSONResponse({"detail": "The database is unavailable."}, status_code=503)
     return JSONResponse({"detail": "The database rejected the request."}, status_code=500)
 

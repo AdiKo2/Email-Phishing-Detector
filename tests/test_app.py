@@ -261,12 +261,24 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.request("POST", "/analyze")[0], 422)
 
     def test_oversized_upload_gets_413_with_or_without_content_length(self):
-        data = b"a " * (app.MAX_UPLOAD_BYTES // 2 + 1000)
+        data = b"a " * (app.MAX_BODY_BYTES // 2 + 1000)
         for chunked in (False, True):
             with self.subTest(chunked=chunked):
                 status, body = self.upload(data, chunked=chunked)
                 self.assertEqual(status, 413, body)
         self.assertEqual(self.saved, [])
+
+    def test_a_file_of_exactly_the_limit_is_accepted(self):
+        status, body = self.upload((b"a" * 1023 + b"\n") * (5 * 1024))
+        self.assertEqual(status, 200, body)
+
+    def test_duration_covers_the_history_lookup(self):
+        def slow_reputation(settings, domain):
+            time.sleep(0.2)
+
+        self.patch("read_sender_reputation", slow_reputation)
+        _, body = self.upload(EMAIL.encode())
+        self.assertGreaterEqual(body["scan"]["duration_ms"], 200)
 
     def test_large_accepted_upload_stays_in_memory(self):
         rolled_to_disk = []
@@ -291,7 +303,8 @@ class HttpTest(unittest.TestCase):
 
     def test_database_errors_are_json_and_do_not_log_the_message(self):
         for error, expected in ((psycopg.OperationalError(EMAIL), 503),
-                                (psycopg.errors.CheckViolation(EMAIL), 500)):
+                                (psycopg.errors.CheckViolation(EMAIL), 500),
+                                (psycopg.errors.ProgramLimitExceeded(EMAIL), 500)):
             with self.subTest(type(error).__name__):
                 self.patch("save_scan", mock.Mock(side_effect=error))
                 self.patch("list_recent_scans", mock.Mock(side_effect=error))
