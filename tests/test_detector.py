@@ -296,6 +296,72 @@ class HostileInputTest(unittest.TestCase):
         self.assertIsNone(result["scan"]["claimed_sent_at"])
 
 
+class ParsingEdgeTest(unittest.TestCase):
+    def html(self, body):
+        return scan(email_text(body, extra="Content-Type: text/html\n"))
+
+    def test_unusable_parameter_charset(self):
+        for name in ("idna''invoice.pdf.exe", "punycode''invoice%ff.pdf.exe"):
+            text = email_text("hi", extra=f"Content-Disposition: attachment; filename*={name}\n")
+            self.assertTrue(details(scan(text), "attachment"), name)
+        text = "From: a@b.example\nContent-Type: multipart/mixed; boundary*=undefined''b\n\n--b--\n"
+        self.assertEqual(detector.sender_domain_of(text), "b.example")
+        scan(text)
+
+    def test_redirect_wrappers_are_unwrapped(self):
+        for wrapper in ("https://nam12.safelinks.protection.outlook.com/?url=",
+                        "https://www.google.com/url?q="):
+            result = self.html(f'<a href="{wrapper}http%3A%2F%2F10.0.0.1%2Flogin">open</a>')
+            self.assertTrue(found(result, "link", "IP-based URL: http://10.0.0.1/login"), wrapper)
+            result = self.html(f'<a href="{wrapper}https%3A%2F%2Fexample.org%2Fa">'
+                               'https://example.org/a</a>')
+            self.assertEqual(details(result, "link"), [], wrapper)
+
+    def test_names_that_look_like_domains_in_link_text(self):
+        html = "".join(f'<a href="https://github.com/o/r">{n}</a>' for n in ("README.md", "setup.py"))
+        html += '<a href="https://learn.microsoft.com/aspnet">ASP.NET</a>'
+        self.assertEqual(details(self.html(html), "link"), [])
+
+    def test_more_brand_country_domains(self):
+        for domain in ("amazon.co.za", "amazon.com.mx", "amazon.de", "amazonaws.com"):
+            result = scan(email_text(f"https://www.{domain}/x", sender=f"Amazon <a@{domain}>"))
+            self.assertEqual(result["scan"]["risk_score"], 0, (domain, details(result)))
+        result = scan(email_text("hi", sender="PayPal <a@amazon.de>"))
+        self.assertTrue(found(result, "sender", "paypal"))
+
+    def test_browser_ignores_tabs_and_newlines_in_links(self):
+        self.assertTrue(found(self.html('<a href="ht&#9;tp://10.0.0.1/x">a</a>'), "link", "IP"))
+        self.assertTrue(found(self.html('<a href="java&#10;script:alert(1)">a</a>'), "link", "code"))
+
+    def test_first_of_two_href_attributes_wins(self):
+        result = self.html('<a href="http://10.0.0.1/x" href="https://www.paypal.com/">a</a>')
+        self.assertTrue(found(result, "link", "IP"))
+
+    def test_raw_non_ascii_in_quoted_printable(self):
+        extra = "Content-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n"
+        result = scan(email_text('<a href="http://\u0430\u0440\u0440le.example/">caf\u00e9 pass=\nword</a>',
+                                 extra=extra))
+        self.assertTrue(found(result, "link", "non-Latin"))
+        self.assertTrue(found(result, "link", "\u0430\u0440\u0440le"))
+        self.assertTrue(found(result, "wording", "password"))
+
+    def test_too_deeply_nested_email_is_not_clean(self):
+        text = "From: a@b.example\n"
+        for depth in range(1500):
+            text += f"Content-Type: multipart/mixed; boundary=b{depth}\n\n--b{depth}\n"
+        result = scan(text + "\nhi")
+        self.assertTrue(found(result, "header", "could not be read"))
+        self.assertNotEqual(result["scan"]["verdict"], "clean")
+
+    def test_many_recipients_and_huge_subject_are_fast(self):
+        recipients = ", ".join(f"a@x{i}.example" for i in range(8000))
+        started = time.perf_counter()
+        scan(f"From: b@c.example\nTo: {recipients}\nSubject: {'a ' * 8000}\n\nhi")
+        result = scan("From: b@c.example\nSubject: " + "=?a?q?b?= " * 80000 + "\n\nhi")
+        self.assertLess(time.perf_counter() - started, 4)
+        self.assertLessEqual(len(result["scan"]["subject"]), 1000)
+
+
 class AttachmentTest(unittest.TestCase):
     def attachment_result(self, filename):
         text = (
@@ -360,6 +426,25 @@ class PrivacyTest(unittest.TestCase):
         result = scan(email_text(f"http://10.0.0.1/u/{encoded}"))
         self.assertNotIn(encoded.rstrip("="), json.dumps(result))
         self.assertTrue(found(result, "link", "http://10.0.0.1/u/"))
+
+    def test_quoted_reply_headers_do_not_erase_the_sender(self):
+        text = ("From: alice@partner.example\nTo: jane@upwind.io\n"
+                "Reply-To: alice@partner.example\nSubject: re: alice@partner.example\n\n"
+                "> From: jane@upwind.io\n> To: Alice <alice@partner.example>\n")
+        row = scan(text)["scan"]
+        self.assertEqual(row["sender_address"], "alice@partner.example")
+        self.assertEqual(row["reply_to"], "alice@partner.example")
+        self.assertEqual(row["subject"], "re: alice@partner.example")
+
+    def test_recipient_of_attached_email_is_hidden(self):
+        text = ("From: jane@upwind.io\nTo: soc@upwind.io\nSubject: fwd for bob@upwind.io\n"
+                "Content-Type: message/rfc822\n\nFrom: x@evil.example\nTo: bob@upwind.io\n\nhi")
+        self.assertNotIn("bob@", json.dumps(scan(text)))
+
+    def test_base64_address_after_a_prefix(self):
+        encoded = base64.b64encode(b"jane@upwind.io").decode().rstrip("=")
+        result = scan(email_text(f"http://10.0.0.1/track_{encoded}"))
+        self.assertNotIn(encoded, json.dumps(result))
 
     def test_empty_hmac_key_rejected(self):
         with self.assertRaises(ValueError):

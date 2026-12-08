@@ -14,6 +14,7 @@ import hmac
 import ipaddress
 import json
 import os
+import quopri
 import re
 import stat
 import sys
@@ -26,11 +27,13 @@ from email.errors import HeaderParseError
 from email.header import decode_header
 from email.message import Message
 from email.parser import HeaderParser
-from email.utils import parsedate_to_datetime
+from email.utils import collapse_rfc2231_value, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal, Optional, Union
-from urllib.parse import SplitResult, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urlsplit
+# Renamed: Message.get_param() below has a parameter called "unquote".
+from urllib.parse import unquote as percent_decode
 
 RULES_FILE = Path(__file__).resolve().with_name("detector_keywords.json")
 
@@ -44,6 +47,7 @@ PLACEHOLDER_INSTANCE_ID = "i-0000000000000000"
 MAX_DETAIL_LENGTH = 300
 MAX_URL_LENGTH = 2048
 MAX_HEADER_LENGTH = 10_000
+MAX_SUBJECT_LENGTH = 1000
 
 Verdict = Literal["phishing", "suspicious", "clean"]
 Source = Literal["upload", "gmail"]
@@ -174,7 +178,7 @@ def header_text(message: Message, name: str) -> Optional[str]:
     value = message.get(name)
     if value is None:
         return None
-    return one_line(decode_words(str(value))) or None
+    return one_line(decode_words(str(value)[:MAX_HEADER_LENGTH])) or None
 
 
 # ---------------------------------------------------------------------------
@@ -244,28 +248,41 @@ RECIPIENT_LINE_RE = re.compile(
 RECEIVED_FOR_RE = re.compile(r"\bfor\s+<?([^\s<>;]+@[^\s<>;]+)", re.IGNORECASE)
 
 
-def recipient_addresses(content: str, message: Message) -> list[str]:
-    """Every recipient address in the email, so it can be kept out of the output."""
-    values = RECIPIENT_LINE_RE.findall(content)
-    for name in RECIPIENT_HEADERS:
-        values.extend(str(value) for value in message.get_all(name, []))
-    for received in message.get_all("Received", []):
-        values.extend(RECEIVED_FOR_RE.findall(str(received)))
-
-    addresses = set()
+def addresses_in(values: list[str]) -> set[str]:
+    found = set()
     for value in values:
-        for text in (value, decode_words(value)):
-            addresses.update(normalise_address(found) for found in ADDRESS_RE.findall(text))
-    addresses.discard(None)
+        decoded = decode_words(value) if "=?" in value else value
+        for text in (value, decoded):
+            found.update(normalise_address(match) for match in ADDRESS_RE.findall(text))
+    found.discard(None)
+    return found
+
+
+def recipient_addresses(content: str, message: Message,
+                        correspondents: set[Optional[str]]) -> list[str]:
+    """Every recipient address in the email, so it can be kept out of the output.
+
+    correspondents are the sender and reply-to. A "To:" line quoted in the body can
+    name them without making them recipients of this email.
+    """
+    headers = []
+    for part in all_parts(message):                 # includes attached emails
+        for name in RECIPIENT_HEADERS:
+            headers.extend(str(value) for value in part.get_all(name, []))
+        for received in part.get_all("Received", []):
+            headers.extend(RECEIVED_FOR_RE.findall(str(received)))
+
+    quoted = addresses_in(RECIPIENT_LINE_RE.findall(content)) - correspondents
     # Longest first, so one address inside another does not leave a remainder.
-    return sorted(addresses, key=len, reverse=True)
+    return sorted(addresses_in(headers) | quoted, key=len, reverse=True)
 
 
 def redact(text: str, recipients: list[str]) -> str:
     """Replace recipient addresses (plain, %40 or bounce-style "=") with a marker."""
+    lowered = text.lower()
     for address in recipients:
         local, _, domain = address.rpartition("@")
-        if local not in text.lower():
+        if domain not in lowered or local not in lowered:   # cheap skip for long To lists
             continue
         # The edges stop "dan@x.co" from matching inside "jordan@x.co" or "dan@x.com".
         pattern = (rf"(?<![A-Za-z0-9]){re.escape(local)}(?:@|%40|=)"
@@ -305,6 +322,7 @@ class Link:
 class Email:
     headers: Message
     has_headers: bool           # False for a plain text file that is not an email
+    fully_parsed: bool          # False if the MIME structure could not be read
     text: str                   # visible text of all text parts
     links: list[Link]
     attachments: list[str]      # file names
@@ -315,16 +333,19 @@ class TolerantMessage(Message):
 
     def get_param(self, param, failobj=None, header="content-type", unquote=True):
         try:
-            return super().get_param(param, failobj, header, unquote)
+            value = super().get_param(param, failobj, header, unquote)
+            # Applying an RFC 2231 charset can fail too, so do it here.
+            return collapse_rfc2231_value(value) if isinstance(value, tuple) else value
         except (TypeError, ValueError):
-            match = re.search(rf'\b{param}\s*=\s*"?([^";\r\n]+)', str(self.get(header, "")),
-                              re.IGNORECASE)
-            return match.group(1) if match else failobj
+            pattern = rf"""\b{param}[*0-9]*\s*=\s*"?(?:[\w-]*'[\w-]*')?([^";\r\n]+)"""
+            match = re.search(pattern, str(self.get(header, "")), re.IGNORECASE)
+            return percent_decode(match.group(1)) if match else failobj
 
 
 def html_link(url: str, shown_text: str = "") -> Link:
     """A link from an HTML attribute, cleaned and bounded in length."""
-    return Link(clean_text(url).strip()[:MAX_URL_LENGTH],
+    url = re.sub(r"[\t\r\n]", "", clean_text(url))      # browsers drop these inside a URL
+    return Link(url.strip()[:MAX_URL_LENGTH],
                 " ".join(clean_text(shown_text).split())[:MAX_URL_LENGTH])
 
 
@@ -342,8 +363,10 @@ class HtmlReader(HTMLParser):
         self._link_text: list[str] = []
         self._inside_script_or_style = False
 
-    def handle_starttag(self, tag, attributes):
-        attributes = dict(attributes)
+    def handle_starttag(self, tag, pairs):
+        attributes = {}
+        for name, value in pairs:
+            attributes.setdefault(name, value)     # browsers use the first of a duplicate
         if tag in ("script", "style"):
             self._inside_script_or_style = True
         elif tag == "a":
@@ -414,17 +437,19 @@ def read_html(html: str) -> tuple[str, list[Link]]:
     return "".join(reader.text), links
 
 
-def parse_message(content: str) -> tuple[Message, bool]:
-    """(message, has_headers). Plain text without email headers becomes the body."""
+def parse_message(content: str) -> tuple[Message, bool, bool]:
+    """(message, has_headers, fully_parsed). Plain text without headers becomes the body."""
+    fully_parsed = True
     try:
         message = message_from_string(content, _class=TolerantMessage)
     except RecursionError:              # absurdly deep multipart nesting
         message = HeaderParser(_class=TolerantMessage).parsestr(content)
+        fully_parsed = False
     if any(name in message for name in KNOWN_HEADERS):
-        return message, True
+        return message, True, fully_parsed
     plain = Message()
     plain.set_payload(content)          # e.g. a note starting "Warning: ..." is not a header
-    return plain, False
+    return plain, False, fully_parsed
 
 
 def all_parts(message: Message):
@@ -437,9 +462,22 @@ def all_parts(message: Message):
             pending.extend(reversed(part.get_payload()))
 
 
+def decode_quoted_printable(text: str, charset: Optional[str]) -> str:
+    """Like get_payload(decode=True), but keeps non-ASCII characters typed in unencoded."""
+    if charset in (None, "us-ascii"):
+        charset = "utf-8"
+    try:
+        data = text.encode(charset)
+    except (LookupError, ValueError):
+        data = text.encode("utf-8", "replace")
+    return decode_bytes(quopri.decodestring(data), charset)
+
+
 def part_text(part: Message) -> str:
     encoding = str(part.get("Content-Transfer-Encoding", "")).strip().lower()
-    if encoding in ("base64", "quoted-printable", "uuencode", "x-uuencode"):
+    if encoding == "quoted-printable":
+        return decode_quoted_printable(str(part.get_payload()), part.get_content_charset())
+    if encoding in ("base64", "uuencode", "x-uuencode"):
         data = part.get_payload(decode=True) or b""
         return decode_bytes(data, part.get_content_charset())
     return str(part.get_payload())      # already text; decoding again would damage it
@@ -455,7 +493,7 @@ def prepare(text: str) -> str:
 
 
 def parse_email(content: str) -> Email:
-    message, has_headers = parse_message(content)
+    message, has_headers, fully_parsed = parse_message(content)
     texts: list[str] = []
     links: list[Link] = []
     attachments: list[str] = []
@@ -475,12 +513,12 @@ def parse_email(content: str) -> Email:
         texts.append(clean_text(body))      # HTML entities can add invisible characters
         links.extend(body_links)
 
-    return Email(message, has_headers, "\n".join(texts), links, attachments)
+    return Email(message, has_headers, fully_parsed, "\n".join(texts), links, attachments)
 
 
 def sender_domain_of(text: str) -> Optional[str]:
     """Lets the web app look up history before calling analyze()."""
-    message, _ = parse_message(prepare(text))
+    message = parse_message(prepare(text))[0]
     return domain_of(mailbox(message, "From")[1])
 
 
@@ -609,7 +647,10 @@ def check_sender(display_name: str, address: Optional[str], rules: dict) -> list
     anyone_can_register = is_listed(domain, rules["free_mail_domains"])
     if anyone_can_register or not is_listed(domain, rules["trusted_domains"]):
         words = re.findall(r"[a-z0-9]+", ADDRESS_RE.sub(" ", display_name).lower())
-        named = [b for b in rules["brands"] if b in map(plain_letters, words)]
+        claimed = set(map(plain_letters, words))
+        if is_country_domain(domain, rules):        # amazon.de may call itself Amazon
+            claimed.discard(registrable_domain(domain, rules).split(".")[0])
+        named = [brand for brand in rules["brands"] if brand in claimed]
         if named:
             add("sender_display_brand",
                 f"Display name claims to be {named[0]} but the sender domain is {domain}")
@@ -647,6 +688,9 @@ def check_headers(email: Email, sender: Optional[str], reply_to: Optional[str],
     def add(rule: str, detail: str) -> None:
         found.append(finding("header", rule, detail, rules))
 
+    if not email.fully_parsed:
+        add("header_unreadable_structure",
+            "Email structure could not be read, so attachments may be hidden")
     if email.has_headers and not sender:
         add("header_missing_sender", "No usable sender address in the From header")
     if sender and reply_to:
@@ -671,8 +715,13 @@ SCRIPT_SCHEMES = ("javascript:", "data:", "vbscript:")
 WEB_LINK_RE = re.compile(r"(https?:|//|www\.)", re.IGNORECASE)
 # Link text that is itself a web address, e.g. "https://www.paypal.com/login".
 SHOWN_ADDRESS_RE = re.compile(
-    r"(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/:?#]\S*)?", re.IGNORECASE)
-BASE64_RE = re.compile(r"[A-Za-z0-9+_-]{8,}={0,2}")
+    r"(https?://|www\.)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/:?#]\S*)?", re.IGNORECASE)
+# Without "http" or "www", other endings are usually file or product names (setup.py, Node.js).
+BARE_ADDRESS_ENDINGS = ("com", "net", "org", "gov", "edu", "il", "uk", "de")
+# Query parameters in which link-rewriting services carry the real destination.
+REDIRECT_PARAMETERS = ("url", "q", "u", "target", "redirect")
+# URL-safe base64 may contain "-" and "_", which also separate a prefix such as "track_".
+BASE64_PATTERNS = (re.compile(r"[A-Za-z0-9+_-]{8,}={0,2}"), re.compile(r"[A-Za-z0-9+]{8,}={0,2}"))
 
 
 def split_url(url: str) -> Optional[SplitResult]:
@@ -691,7 +740,7 @@ def split_url(url: str) -> Optional[SplitResult]:
 
 
 def host_of(parts: SplitResult) -> str:
-    host = unquote(parts.hostname).lower().rstrip(".")
+    host = percent_decode(parts.hostname).lower().rstrip(".")
     return host[4:] if host.startswith("www.") else host
 
 
@@ -725,15 +774,11 @@ def hide_encoded_address(match: re.Match) -> str:
 def display_url(url: str) -> str:
     """A URL safe to show: no query or fragment (they often carry the victim's address)."""
     url = url.split("?", 1)[0].split("#", 1)[0]
-    while unquote(url) != url:                      # so encoded addresses can be redacted
-        url = unquote(url)
-    return BASE64_RE.sub(hide_encoded_address, url)
-
-
-def is_file_name(text: str, rules: dict) -> bool:
-    """"report.pdf" and "Node.js" look like domains but are not ("paypal.com" is one)."""
-    ending = text.rsplit(".", 1)[-1]
-    return ending != "com" and any(ending in group for group in rules["attachment_extensions"].values())
+    while percent_decode(url) != url:                      # so encoded addresses can be redacted
+        url = percent_decode(url)
+    for pattern in BASE64_PATTERNS:
+        url = pattern.sub(hide_encoded_address, url)
+    return url
 
 
 def shown_domain_mismatch(link: Link, host: str, rules: dict) -> Optional[str]:
@@ -741,9 +786,8 @@ def shown_domain_mismatch(link: Link, host: str, rules: dict) -> Optional[str]:
     match = SHOWN_ADDRESS_RE.fullmatch(link.shown_text)
     if not match:
         return None
-    shown = match.group(1).lower()
-    shown = shown[4:] if shown.startswith("www.") else shown
-    if is_file_name(shown, rules):
+    prefix, shown = match.group(1), match.group(2).lower()
+    if not prefix and shown.rsplit(".", 1)[-1] not in BARE_ADDRESS_ENDINGS:
         return None
     if registrable_domain(shown, rules) == registrable_domain(host, rules):
         return None
@@ -751,6 +795,17 @@ def shown_domain_mismatch(link: Link, host: str, rules: dict) -> Optional[str]:
     if is_listed(shown, trusted) and is_listed(host, trusted):     # e.g. youtube.com -> youtu.be
         return None
     return shown
+
+
+def unwrap_redirect(link: Link, rules: dict) -> Link:
+    """For a redirect through a trusted site (Safe Links, google.com/url), the real target."""
+    parts = split_url(link.url) if WEB_LINK_RE.match(link.url) else None
+    if parts is None or not is_listed(host_of(parts), rules["trusted_domains"]):
+        return link
+    for name, value in parse_qsl(parts.query):
+        if name.lower() in REDIRECT_PARAMETERS and value.lower().startswith(("http:", "https:")):
+            return Link(value, link.shown_text)
+    return link
 
 
 def check_web_link(link: Link, parts: SplitResult, rules: dict) -> list[Finding]:
@@ -803,6 +858,7 @@ def check_links(links: list[Link], rules: dict) -> tuple[list[Finding], bool]:
     found: list[Finding] = []
     has_untrusted_link = False
     for link in dict.fromkeys(links):               # unique, in order
+        link = unwrap_redirect(link, rules)
         if link.url.lower().startswith(SCRIPT_SCHEMES):
             scheme = link.url.split(":", 1)[0].lower()
             found.append(finding("link", "link_script_or_data",
@@ -964,9 +1020,9 @@ def analyze(text: str, hmac_key: Union[bytes, str],
 
     content = prepare(text)
     email = parse_email(content)
-    recipients = recipient_addresses(content, email.headers)
     display_name, sender = mailbox(email.headers, "From")
     reply_to = mailbox(email.headers, "Reply-To")[1]
+    recipients = recipient_addresses(content, email.headers, {sender, reply_to})
     recipient = mailbox(email.headers, "To")[1]
     sender_domain = domain_of(sender)
     subject = header_text(email.headers, "Subject") or ""
@@ -995,7 +1051,8 @@ def analyze(text: str, hmac_key: Union[bytes, str],
         sender_address=unless_recipient(sender, recipients),
         sender_domain=sender_domain,
         reply_to=unless_recipient(reply_to, recipients),
-        subject=redact(subject, recipients) or None,
+        # Redact before shortening, so a cut can never leave part of an address.
+        subject=redact(subject, recipients)[:MAX_SUBJECT_LENGTH] or None,
         claimed_sent_at=sent_at.isoformat() if sent_at else None,
         recipient_domain=domain_of(recipient),
         recipient_hash=hash_recipient(recipient, hmac_key) if recipient else None,

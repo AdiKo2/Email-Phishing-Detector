@@ -24,6 +24,7 @@
     "sender_suspicious_tld": 15,
 
     "header_auth_failed": 30,
+    "header_unreadable_structure": 30,
     "header_reply_to": 15,
     "header_missing_sender": 10,
     "header_date_future": 10,
@@ -47,7 +48,7 @@
     "whatsapp", "youtube"
   ],
   "trusted_domains": [
-    "amazon.com", "amazon.co.uk", "apple.com", "docusign.com", "docusign.net", "dhl.com",
+    "amazon.com", "amazon.co.uk", "amazonaws.com", "asp.net", "apple.com", "docusign.com", "docusign.net", "dhl.com",
     "dropbox.com", "facebook.com", "facebookmail.com", "fedex.com", "gmail.com",
     "google.com", "google.co.il", "google.co.uk", "googlemail.com", "icloud.com",
     "instagram.com", "linkedin.com", "live.com", "microsoft.com", "microsoftonline.com",
@@ -63,7 +64,8 @@
   "suspicious_tlds": ["click", "gq", "ml", "mov", "tk", "top", "xyz", "zip"],
   "url_shorteners": ["bit.ly", "goo.gl", "is.gd", "ow.ly", "t.co", "tinyurl.com"],
   "multi_part_suffixes": [
-    "ac.il", "co.il", "gov.il", "org.il", "co.uk", "org.uk", "com.au", "com.br", "co.in", "co.jp"
+    "ac.il", "co.il", "gov.il", "org.il", "co.uk", "org.uk", "com.au", "com.br", "co.in", "co.jp",
+    "co.kr", "co.nz", "co.za", "com.ar", "com.hk", "com.mx", "com.sg", "com.tr"
   ],
   "max_subdomains": 3,
 
