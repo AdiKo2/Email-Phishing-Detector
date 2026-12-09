@@ -8,3 +8,8 @@
 *.tfplan
 crash.log
 crash.*.log
+
+# Editor and OS clutter.
+.DS_Store
+.Rhistory
+.idea/

@@ -58,12 +58,15 @@ if set, otherwise a clearly named dev-only key (CLI scans are never saved).
 
 ## Tests
 
-Run them inside the image. The database and cache tests run only when Postgres and Valkey are up, so this is **not** run
-with `--no-deps` (the database tests create and drop their own database). With both up, all 117 tests run:
+Run them inside the image. The database and cache tests run only when Postgres and Valkey are reachable (the database
+tests create and drop their own database). With both up, all 117 tests run:
 
 ```bash
 docker compose run --rm -v "$PWD/tests:/app/tests:ro" -v "$PWD/samples:/app/samples:ro" app python -m unittest discover -s tests
 ```
+
+Without them, those tests skip instead of failing. `--no-deps` alone does not show this if the services are already
+running, because the container can still reach them; stop them first with `docker compose stop db valkey`.
 
 ## Settings: local versus AWS
 
