@@ -15,6 +15,16 @@ services:
       retries: 20
     restart: unless-stopped
 
+  valkey:
+    # Optional cache for sender reputation. No volume: it is rebuilt from the database.
+    image: valkey/valkey:8.1-alpine
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
   app:
     build: .
     ports:
@@ -26,9 +36,13 @@ services:
       DB_USER: ${DB_USER}
       DB_PASSWORD: ${DB_PASSWORD}
       RECIPIENT_HMAC_KEY: ${RECIPIENT_HMAC_KEY}
+      CACHE_URL: redis://valkey:6379
     depends_on:
       db:
         condition: service_healthy
+      valkey:
+        # The cache is optional, so the app does not wait for it to be healthy.
+        condition: service_started
     restart: unless-stopped
 
 volumes:

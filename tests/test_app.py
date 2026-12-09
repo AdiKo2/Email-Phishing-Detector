@@ -584,5 +584,19 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.count("scans"), 1)
 
 
+@unittest.skipIf(app is None or not os.getenv("CACHE_URL"), "no cache configured")
+class CacheIntegrationTest(unittest.TestCase):
+    def test_round_trip_with_ttl(self):
+        cache = app.open_cache(os.environ["CACHE_URL"])
+        self.addCleanup(cache.delete, app.cache_key("it-test.example"))
+        row = app.detector.SenderReputationRow("it-test.example", 3, 1,
+                                               "2026-01-01T00:00:00+00:00",
+                                               "2026-01-02T00:00:00+00:00")
+        app.cache_put_reputation(cache, row)
+        self.assertEqual(app.cache_get_reputation(cache, "it-test.example"), row)
+        ttl = cache.ttl(app.cache_key("it-test.example"))
+        self.assertTrue(1 <= ttl <= app.CACHE_TTL_SECONDS, ttl)
+
+
 if __name__ == "__main__":
     unittest.main()

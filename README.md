@@ -8,7 +8,9 @@
 
 ## Run locally with Docker
 
-One app container plus one Postgres container.
+One app container, one Postgres container and one Valkey container. Valkey caches each
+sender domain's reputation for 10 minutes; the cache is optional, and the app works
+(just reads the database every time) if `CACHE_URL` is unset or Valkey is down.
 
 ```sh
 cp .env.example .env              # dev-only credentials; .env is gitignored
@@ -35,8 +37,8 @@ Run the CLI inside the image (no database needed). Mount the samples, which are 
 docker compose run --rm --no-deps -v "$PWD/samples:/samples:ro" app python detector.py /samples/phishing.eml
 ```
 
-Run the tests inside the image. Without `--no-deps` the database tests run too
-(they create and drop their own database):
+Run the tests inside the image. Without `--no-deps` the database and cache tests run too
+(the database tests create and drop their own database):
 
 ```sh
 docker compose run --rm --no-deps -v "$PWD/tests:/app/tests:ro" -v "$PWD/samples:/app/samples:ro" app python -m unittest discover -s tests
