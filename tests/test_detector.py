@@ -152,6 +152,10 @@ class LinkTest(unittest.TestCase):
             self.link_result(url)
         self.assertTrue(found(self.link_result("http://[::1]/a"), "link", "IP"))
 
+    def test_lookalike_of_recipients_own_domain(self):
+        self.assertTrue(found(self.link_result("https://upwind-mail.com/login"), "link", "imitates"))
+        self.assertEqual(self.link_result("https://upwind.io/x")["scan"]["risk_score"], 0)
+
     def test_backslash_does_not_hide_the_host(self):
         result = self.link_result("http://10.0.0.1\\@google.com/x")
         self.assertTrue(found(result, "link", "IP"))
