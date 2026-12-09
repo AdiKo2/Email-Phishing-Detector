@@ -1,5 +1,6 @@
 {
   "thresholds": {"suspicious": 25, "phishing": 60},
+  "wording_max_points": 20,
 
   "points": {
     "link_blocked_domain": 60,
