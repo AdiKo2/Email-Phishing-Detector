@@ -1,4 +1,5 @@
 # Everything the app stack needs. Names and addresses only, no secret values.
+# The one exception is app_password (sensitive), which is for the human to read.
 
 output "region" {
   value = var.region
@@ -64,4 +65,18 @@ output "cache_security_group_id" {
 output "cache_cluster_id" {
   description = "The CacheClusterId of the single node, for CloudWatch metrics."
   value       = one(aws_elasticache_replication_group.cache.member_clusters)
+}
+
+output "app_password_parameter_name" {
+  value = aws_ssm_parameter.app_password.name
+}
+
+output "app_password_parameter_arn" {
+  value = aws_ssm_parameter.app_password.arn
+}
+
+output "app_password" {
+  description = "The app login password. Read it with: terraform -chdir=terraform/foundation output -raw app_password"
+  value       = random_password.app_password.result
+  sensitive   = true
 }

@@ -1,4 +1,4 @@
-# The foundation stack: network, database and the HMAC key.
+# The foundation stack: network, database, cache, the HMAC key and the app password.
 # Created in advance and kept between work sessions.
 
 terraform {
