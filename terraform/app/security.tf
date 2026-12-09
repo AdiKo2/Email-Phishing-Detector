@@ -1,5 +1,6 @@
 # Who may talk to whom:
 #   allowed IPs --80--> alb-sg --8000--> app-sg --5432--> db-sg
+#                                               \--6379--> cache-sg
 # No SSH anywhere: shells go through SSM Session Manager.
 #
 # The groups have no inline rules. Each rule is its own resource, because the
@@ -75,6 +76,15 @@ resource "aws_vpc_security_group_egress_rule" "app_to_db" {
   to_port                      = 5432
 }
 
+resource "aws_vpc_security_group_egress_rule" "app_to_cache" {
+  security_group_id            = aws_security_group.app.id
+  description                  = "Valkey to the cache"
+  referenced_security_group_id = local.foundation.cache_security_group_id
+  ip_protocol                  = "tcp"
+  from_port                    = 6379
+  to_port                      = 6379
+}
+
 # --- Database ----------------------------------------------------------------
 
 # db-sg belongs to the foundation stack, but this rule lives here so it is
@@ -86,4 +96,16 @@ resource "aws_vpc_security_group_ingress_rule" "db_from_app" {
   ip_protocol                  = "tcp"
   from_port                    = 5432
   to_port                      = 5432
+}
+
+# --- Cache -------------------------------------------------------------------
+
+# Same as db-sg: cache-sg belongs to the foundation stack, the rule lives here.
+resource "aws_vpc_security_group_ingress_rule" "cache_from_app" {
+  security_group_id            = local.foundation.cache_security_group_id
+  description                  = "Valkey from the app instances only"
+  referenced_security_group_id = aws_security_group.app.id
+  ip_protocol                  = "tcp"
+  from_port                    = 6379
+  to_port                      = 6379
 }

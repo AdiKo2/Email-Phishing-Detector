@@ -4,7 +4,7 @@ Two stacks, each with its own local state file:
 
 | Stack | Contains | Lifetime |
 |---|---|---|
-| `foundation/` | VPC, subnets, RDS PostgreSQL, HMAC key | Created in advance, kept between sessions |
+| `foundation/` | VPC, subnets, RDS PostgreSQL, Valkey cache (ElastiCache), HMAC key | Created in advance, kept between sessions |
 | `app/` | Load balancer, 2 instances (Auto Scaling Group), S3 code bucket, IAM role, logs, dashboard, alarms | Created for a session, destroyed after it |
 
 The commands below run from the repository root and assume the default region
@@ -35,7 +35,7 @@ aws configure set region eu-north-1
 
 ## Deploy
 
-Foundation first (once, about 10 minutes because of RDS):
+Foundation first (once, about 20-25 minutes because of RDS and the cache):
 
 ```bash
 terraform -chdir=terraform/foundation init
@@ -101,7 +101,7 @@ A file added to the app must also be added to `app_files` in `app/storage.tf`.
 
 ## Look inside
 
-**Dashboard** (health, CPU, memory, disk, requests, errors, latency, RDS, alarms, logs):
+**Dashboard** (health, CPU, memory, disk, requests, errors, latency, RDS, cache, alarms, logs):
 
 ```bash
 terraform -chdir=terraform/app output -raw dashboard_url
@@ -222,6 +222,10 @@ aws rds describe-db-instances --query 'DBInstances[].DBInstanceIdentifier'
 ```
 
 ```bash
+aws elasticache describe-replication-groups --query 'ReplicationGroups[].ReplicationGroupId'
+```
+
+```bash
 aws rds describe-db-snapshots --query 'DBSnapshots[].DBSnapshotIdentifier'
 ```
 
@@ -247,8 +251,8 @@ aws ec2 describe-vpcs --filters Name=tag:Project,Values=phishing-detector --quer
 
 ## Cost
 
-Everything running is roughly **$2 a day** (load balancer, instances, RDS,
-public IPv4 addresses). To keep the free-plan credit:
+Everything running is roughly **$2.35 a day** (load balancer, instances, RDS,
+the cache, public IPv4 addresses). To keep the free-plan credit:
 
 - Destroy the app stack after every session.
 - Stop RDS between sessions. AWS **starts it again by itself after 7 days**.
@@ -258,6 +262,8 @@ public IPv4 addresses). To keep the free-plan credit:
 aws rds stop-db-instance --db-instance-identifier phishing-detector-db
 ```
 
+- The cache (~$0.35 a day) **cannot be stopped**. It costs that much for as
+  long as the foundation exists.
 - Destroy the foundation too once the project is over.
 
 ## Keep safe

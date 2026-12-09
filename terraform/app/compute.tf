@@ -56,6 +56,7 @@ resource "aws_launch_template" "app" {
     db_name              = local.foundation.db_name
     db_secret_arn        = local.foundation.db_secret_arn
     hmac_parameter_name  = local.foundation.hmac_parameter_name
+    cache_url            = local.foundation.cache_url
     cloudwatch_agent_cfg = local.cloudwatch_agent_config
   }))
 

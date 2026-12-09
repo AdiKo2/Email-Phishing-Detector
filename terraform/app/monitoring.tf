@@ -130,9 +130,10 @@ resource "aws_cloudwatch_metric_alarm" "high_cpu" {
 # --- Dashboard ---------------------------------------------------------------
 
 locals {
-  alb_dimension = ["LoadBalancer", aws_lb.app.arn_suffix]
-  tg_dimension  = ["TargetGroup", aws_lb_target_group.app.arn_suffix]
-  db_dimension  = ["DBInstanceIdentifier", local.foundation.db_instance_identifier]
+  alb_dimension   = ["LoadBalancer", aws_lb.app.arn_suffix]
+  tg_dimension    = ["TargetGroup", aws_lb_target_group.app.arn_suffix]
+  db_dimension    = ["DBInstanceIdentifier", local.foundation.db_instance_identifier]
+  cache_dimension = ["CacheClusterId", local.foundation.cache_cluster_id]
 
   # SEARCH expressions draw one line per instance, including replacements,
   # without Terraform knowing any instance id. The two EC2 searches cover every
@@ -217,7 +218,41 @@ locals {
         concat(["AWS/RDS", "DatabaseConnections"], local.db_dimension),
       ]
     },
+    {
+      title = "Cache hits and misses"
+      stat  = "Sum"
+      metrics = [
+        concat(["AWS/ElastiCache", "CacheHits"], local.cache_dimension),
+        concat(["AWS/ElastiCache", "CacheMisses"], local.cache_dimension),
+      ]
+    },
+    {
+      title = "Cache CPU (%)"
+      stat  = "Average"
+      metrics = [
+        concat(["AWS/ElastiCache", "EngineCPUUtilization"], local.cache_dimension),
+      ]
+    },
+    {
+      title = "Cache memory used (%)"
+      stat  = "Average"
+      metrics = [
+        concat(["AWS/ElastiCache", "DatabaseMemoryUsagePercentage"], local.cache_dimension),
+      ]
+    },
+    {
+      title = "Cache connections"
+      stat  = "Maximum"
+      metrics = [
+        concat(["AWS/ElastiCache", "CurrConnections"], local.cache_dimension),
+      ]
+    },
   ]
+}
+
+locals {
+  # The alarm and log widgets go below the metric rows.
+  metric_rows = ceil(length(local.metric_widgets) / 2)
 }
 
 resource "aws_cloudwatch_dashboard" "app" {
@@ -245,7 +280,7 @@ resource "aws_cloudwatch_dashboard" "app" {
         {
           type   = "alarm"
           x      = 0
-          y      = 30
+          y      = local.metric_rows * 6
           width  = 24
           height = 3
           properties = {
@@ -260,7 +295,7 @@ resource "aws_cloudwatch_dashboard" "app" {
         {
           type   = "log"
           x      = 0
-          y      = 33
+          y      = local.metric_rows * 6 + 3
           width  = 24
           height = 8
           properties = {

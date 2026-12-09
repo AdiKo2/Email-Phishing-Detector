@@ -51,3 +51,17 @@ output "hmac_parameter_name" {
 output "hmac_parameter_arn" {
   value = aws_ssm_parameter.recipient_hmac_key.arn
 }
+
+output "cache_url" {
+  description = "Where the app finds the cache (TLS)."
+  value       = "rediss://${aws_elasticache_replication_group.cache.primary_endpoint_address}:6379"
+}
+
+output "cache_security_group_id" {
+  value = aws_security_group.cache.id
+}
+
+output "cache_cluster_id" {
+  description = "The CacheClusterId of the single node, for CloudWatch metrics."
+  value       = one(aws_elasticache_replication_group.cache.member_clusters)
+}
