@@ -26,7 +26,8 @@ what each file is for, how it is organised, what its main functions and resource
 11. [AWS services used](#11-aws-services-used)
 12. [Design reasoning, tied to the code](#12-design-reasoning-tied-to-the-code)
 13. [Run and deploy (short)](#13-run-and-deploy-short)
-14. [Known limits, the Gmail add-on, screenshots](#14-known-limits-the-gmail-add-on-screenshots)
+14. [Known limits and the Gmail add-on](#14-known-limits-and-the-gmail-add-on)
+15. [Screenshots](#15-screenshots)
 
 ---
 
@@ -645,7 +646,7 @@ The generated secrets live there too, and the disposable, costly parts (load bal
 
 ---
 
-## 14. Known limits, the Gmail add-on, screenshots
+## 14. Known limits and the Gmail add-on
 
 **Known limits**
 
@@ -659,5 +660,27 @@ The generated secrets live there too, and the disposable, costly parts (load bal
 **Gmail add-on: not built.** It would be a small Apps Script add-on that sends the open message to the same `POST /analyze` (the `source` column already allows `gmail`).
 It needs HTTPS, which CloudFront provides, and authentication from Google's servers, for example a shared-secret header next to the login. No new backend would be needed.
 
-**Screenshots:** none yet. **TODO:** add `site-result.png`, `dashboard.png`, `alarms.png` and `logs.png` to
-[`docs/screenshots/`](docs/screenshots/README.md) (names and contents are listed there), then show them here. Blur hostnames and never show the password.
+---
+
+## 15. Screenshots
+
+All taken from the deployed stack in eu-north-1.
+
+**The site, through CloudFront,** after scanning [`samples/phishing.eml`](samples/phishing.eml): the verdict, the score, the instance
+that served it (`Served by`) and the indicator rows as they are saved in the database. The `history` row comes from earlier scans of the same sender.
+
+<img src="docs/screenshots/site-result.png" alt="The site showing a phishing verdict with a risk score of 100 and its indicators" width="800">
+
+**The CloudWatch dashboard** (`monitoring.tf`): healthy and unhealthy hosts as the load balancer sees them, EC2 status checks,
+CPU, memory and disk per instance, and requests. Near 15:00 one host goes unhealthy and the count returns to 2 when Auto Scaling replaces it.
+
+<img src="docs/screenshots/dashboard.png" alt="The CloudWatch dashboard with host health, CPU, memory, disk and request graphs" width="800">
+
+**The three alarms,** all back to `OK`.
+
+<img src="docs/screenshots/alarms.png" alt="The three CloudWatch alarms in the OK state" width="800">
+
+**The app log** (the dashboard's log panel, health checks hidden): requests from both instances and one `scan saved id=…` line
+per scan, with no addresses, subjects or email content.
+
+<img src="docs/screenshots/logs.png" alt="CloudWatch log lines from two instances showing requests and saved scan ids" width="800">
