@@ -23,9 +23,10 @@ what each file is for, how it is organised, what its main functions and resource
 8. [Docker files and dependencies](#8-docker-files-and-dependencies)
 9. [The tests](#9-the-tests)
 10. [Terraform, resource by resource](#10-terraform-resource-by-resource)
-11. [Design reasoning, tied to the code](#11-design-reasoning-tied-to-the-code)
-12. [Run and deploy (short)](#12-run-and-deploy-short)
-13. [Known limits, the Gmail add-on, screenshots](#13-known-limits-the-gmail-add-on-screenshots)
+11. [AWS services used](#11-aws-services-used)
+12. [Design reasoning, tied to the code](#12-design-reasoning-tied-to-the-code)
+13. [Run and deploy (short)](#13-run-and-deploy-short)
+14. [Known limits, the Gmail add-on, screenshots](#14-known-limits-the-gmail-add-on-screenshots)
 
 ---
 
@@ -408,6 +409,7 @@ How to run them: [`docs/local-development.md`](docs/local-development.md#tests).
 
 Two stacks, each with its own local state. The foundation is created in advance and kept; the app stack is created for a session and destroyed after it.
 The app stack reads the foundation's outputs with `terraform_remote_state` ([`terraform/app/foundation.tf`](terraform/app/foundation.tf)), so it is created last and destroyed first.
+For a service-by-service view (what each AWS service is, what it does here, its settings and cost) see [section 11](#11-aws-services-used).
 
 ### The running system
 
@@ -556,7 +558,158 @@ The log widget queries `/phishing-detector/app`, newest first, hiding `GET /heal
 
 ---
 
-## 11. Design reasoning, tied to the code
+## 11. AWS services used
+
+Everything runs in **`eu-north-1` (Stockholm)**, the one region a free-plan AWS project may use, except where the table says otherwise.
+Prices are the rough per-day figures from the design notes (taken from `us-east-1`, which `eu-north-1` is close to); check current pricing before relying on them.
+
+| Service | Its role here | Terraform | Region | Rough cost |
+|---|---|---|---|---|
+| [VPC](#vpc) | The network: two public subnets, two private DB subnets, route tables, internet gateway | `foundation/network.tf` | eu-north-1 | Free, except public IPv4 addresses |
+| [EC2](#ec2) | Two `t4g.micro` app servers | `app/compute.tf` | eu-north-1 | about $0.40 a day for two |
+| [Auto Scaling](#auto-scaling) | Keeps exactly two instances, replaces failed ones, rolls out new code | `app/compute.tf` | eu-north-1 | Free (you pay for the instances) |
+| [Elastic Load Balancing](#elastic-load-balancing) | An Application Load Balancer that spreads traffic and health-checks | `app/alb.tf` | eu-north-1 | about $0.55 a day plus usage |
+| [CloudFront](#cloudfront) | Free HTTPS in front of the ALB, and the only way in | `app/cdn.tf` | Global (metrics in us-east-1) | About $0 (always-free allowance) |
+| [RDS for PostgreSQL](#rds-for-postgresql) | Stores scans, indicators and sender reputation | `foundation/database.tf` | eu-north-1 | about $0.40 a day |
+| [ElastiCache (Valkey)](#elasticache-valkey) | Caches each sender's reputation | `foundation/cache.tf` | eu-north-1 | about $0.35 a day |
+| [S3](#s3) | A private bucket holding the zipped app code | `app/storage.tf` | eu-north-1 | About $0 |
+| [IAM](#iam) | The instance role and its least-privilege policy | `app/iam.tf` | Global | Free |
+| [Secrets Manager](#secrets-manager) | The database login, created and managed by RDS | `foundation/database.tf` | eu-north-1 | Small (per secret per month) |
+| [Systems Manager](#systems-manager) | Parameter Store for two secrets, Session Manager instead of SSH, the public AMI parameter | `foundation/secrets.tf`, `app/iam.tf`, `app/compute.tf` | eu-north-1 | Free (standard parameters) |
+| [KMS](#kms) | The AWS-managed keys behind every encryption setting | Implicit | eu-north-1 | Free (AWS-managed keys) |
+| [CloudWatch](#cloudwatch) | Metrics, Logs, one dashboard, three alarms, the agent | `app/monitoring.tf` | eu-north-1 (CloudFront metrics read from us-east-1) | Small (see the entry) |
+| [SNS](#sns) | Optional alarm email | `app/monitoring.tf` | eu-north-1 | Free at this volume |
+| [STS](#sts) | Short-lived credentials for the instance role (and the deployer's identity check) | Implicit | eu-north-1 | Free |
+| [AWS Budgets](#aws-budgets) | A spending alert at $20 and $50 | Not in Terraform | Global | Free for a couple of budgets |
+
+Not used: NAT Gateway, Route 53 or ACM (no domain), WAF, ECS or Docker on AWS, a KMS customer-managed key, an S3 Terraform backend.
+
+### VPC
+
+- **What it is:** a private network of your own inside AWS, split into subnets with rules about what can reach what.
+- **Used for:** a VPC `10.0.0.0/16` over two Availability Zones. Two **public subnets** hold the ALB and the instances; two **private DB subnets** hold RDS and the cache.
+- **Terraform:** `aws_vpc.main`, `aws_internet_gateway.main`, `aws_subnet.public` and `aws_subnet.db` (two each), `aws_route_table.public` (`0.0.0.0/0` through the gateway) and `aws_route_table.db` (no routes beyond the VPC), plus their associations, all in `foundation/network.tf`. Security groups (a VPC feature) are in `foundation/database.tf`, `foundation/cache.tf` and `app/security.tf`.
+- **Key settings:** the zones are chosen with `data.aws_ec2_instance_type_offerings`, because not every zone sells `t4g.micro`. **No NAT Gateway** (about $1 a day): the instances have public IPs for outbound traffic only, and the security group allows inbound from the ALB only. The DB subnets have no route to the internet.
+- **Cost:** the VPC, subnets, routes, gateway and security groups are free. Each **public IPv4 address** costs a small hourly fee: about $0.50 a day for the four (two on the ALB, two on the instances).
+
+### EC2
+
+- **What it is:** virtual servers.
+- **Used for:** the two app servers, each running the whole app (UI, API and detector) as a systemd service.
+- **Terraform:** `aws_launch_template.app` in `app/compute.tf` (the instances themselves are launched by the Auto Scaling Group). `data.aws_ssm_parameter.al2023_arm64` supplies the image.
+- **Key settings:** `t4g.micro` (ARM, the cheapest option) with the latest Amazon Linux 2023 ARM image. **IMDSv2 required** (`http_tokens = "required"`, hop limit 1), so instance credentials need a session token. Root volume **gp3, encrypted**. A public IP for outbound traffic only. **Detailed (1-minute) monitoring** on, so graphs move during a demo. Tags set on the instance, volume and network interface, because default tags do not reach what an Auto Scaling Group launches. Boot script: `user_data.sh.tftpl`.
+- **Cost:** about $0.40 a day for two instances, plus a few cents for the small EBS volumes.
+
+### Auto Scaling
+
+- **What it is:** a group that keeps a set number of instances running and replaces any that fail.
+- **Used for:** keeping **exactly two** identical instances, one per zone, and rolling out new code.
+- **Terraform:** `aws_autoscaling_group.app` in `app/compute.tf`.
+- **Key settings:** `min = max = desired = 2` (this is for availability, not for scaling). **`health_check_type = "ELB"`**, so an instance that fails `/health` is replaced and not only a dead one. 300 s health-check grace period for the boot. A rolling `instance_refresh` (50% healthy, 360 s warm-up) replaces instances one at a time when the launch template changes, which happens when the code zip changes.
+- **Cost:** free; you pay for the instances.
+
+### Elastic Load Balancing
+
+- **What it is:** a managed load balancer that spreads requests over healthy servers.
+- **Used for:** one internet-facing **Application Load Balancer** in front of the instances.
+- **Terraform:** `aws_lb.app`, `aws_lb_target_group.app`, `aws_lb_listener.http` and `aws_lb_listener_rule.from_cloudfront` in `app/alb.tf`; its security group `alb-sg` and rules in `app/security.tf`.
+- **Key settings:** the listener is HTTP 80 and its **default action is a fixed 403**. One rule forwards to the target group only when the request carries the secret `X-Origin-Verify` header that CloudFront adds. `alb-sg` accepts port 80 from CloudFront only. The target group health check is `GET /health` every 15 s, 2 failures to unhealthy, 2 successes to healthy, with a 30 s deregistration delay. Idle timeout 60 s (shorter than the app's 65 s keep-alive), invalid header fields dropped.
+- **Cost:** about $0.55 a day plus a small usage charge.
+
+### CloudFront
+
+- **What it is:** a global content delivery network that sits in front of a website.
+- **Used for:** **HTTPS without owning a domain** (every distribution gets `https://<id>.cloudfront.net` with an AWS certificate), so the login and the email upload are encrypted. It is also the only thing allowed to reach the ALB.
+- **Terraform:** `aws_cloudfront_distribution.app`, `aws_cloudfront_cache_policy.login` and `random_password.origin_secret` in `app/cdn.tf`; `data.aws_cloudfront_origin_request_policy.all_viewer_except_host` (the AWS-managed `Managed-AllViewerExceptHostHeader` policy) in the same file; `data.aws_ec2_managed_prefix_list.cloudfront` (the AWS-managed `com.amazonaws.global.cloudfront.origin-facing` list) in `app/security.tf`.
+- **Key settings:** viewers are redirected to HTTPS and all methods are allowed. The origin is the ALB over HTTP 80, with the custom header `X-Origin-Verify`. The **cache policy is custom**: `Authorization` is its only header and the TTLs are 0/0/1, because CloudFront drops that header otherwise and the managed `CachingDisabled` policy cannot hold headers; with the app's `Cache-Control: no-store`, nothing is stored. The managed origin request policy forwards everything except `Host`. Errors 500, 502, 503 and 504 are not cached. `PriceClass_100`. The CloudFront-to-ALB hop is plain HTTP.
+- **Region:** CloudFront is global. Its metrics are published in `us-east-1`, which is why the dashboard's CloudFront widget reads that region.
+- **Cost:** about $0 (the always-free allowance is 1 TB and 10 million requests a month). A distribution takes 5 to 15 minutes to create or delete.
+
+### RDS for PostgreSQL
+
+- **What it is:** a managed database: AWS runs, patches and backs up PostgreSQL.
+- **Used for:** the `scans`, `scan_indicators` and `sender_reputation` tables.
+- **Terraform:** `aws_db_instance.main` and `aws_db_subnet_group.main` in `foundation/database.tf`.
+- **Key settings:** PostgreSQL 16, `db.t4g.micro`, 20 GB gp3, **storage encrypted**, `publicly_accessible = false`, in the private DB subnets behind `db-sg` (5432 from the app's security group only). `manage_master_user_password = true`, so RDS creates the password and keeps it in Secrets Manager. **Single-AZ** (Multi-AZ doubles the cost; production would use it). 1 day of backups, no deletion protection and no final snapshot, so `terraform destroy` is clean. It can be created in advance, as the assignment allows.
+- **Cost:** about $0.40 a day. It can be stopped between sessions (AWS restarts it after 7 days); a stopped database still costs a little for storage and its secret.
+
+### ElastiCache (Valkey)
+
+- **What it is:** a managed in-memory cache (here Valkey, the open-source Redis fork).
+- **Used for:** caching each sender domain's reputation row for 10 minutes, shared by both instances. It is optional for the app: any failure falls back to RDS.
+- **Terraform:** `aws_elasticache_replication_group.cache` and `aws_elasticache_subnet_group.cache` in `foundation/cache.tf`; `cache-sg` is created there and its rule (6379 from the app's security group) in `app/security.tf`.
+- **Key settings:** Valkey 8.1, one `cache.t4g.micro` node, no replica or failover, **TLS and encryption at rest**, no AUTH token (the security group and TLS protect it, and only sender domains are cached), no snapshots. Created in the foundation because it takes 10 to 15 minutes.
+- **Cost:** about $0.35 a day. It **cannot be stopped**, so it costs that for as long as the foundation exists.
+
+### S3
+
+- **What it is:** object storage.
+- **Used for:** one private bucket holding the zipped app code, which each instance downloads at boot.
+- **Terraform:** `aws_s3_bucket.app`, `aws_s3_bucket_public_access_block.app`, `aws_s3_bucket_server_side_encryption_configuration.app` and `aws_s3_object.app` in `app/storage.tf`. The zip is built by `data.archive_file.app` from an allow-list of six files.
+- **Key settings:** public access fully blocked, server-side encryption (`AES256`, S3's own keys), `force_destroy = true` so `destroy` removes a non-empty bucket. The object name contains the zip's MD5, so new code means a new object, a new launch template and a rolling replacement. The instance role may only `s3:GetObject` on this bucket.
+- **Cost:** about $0 (one small file).
+
+### IAM
+
+- **What it is:** identities and permissions.
+- **Used for:** the role the instances run as, so **no access keys exist anywhere**.
+- **Terraform:** `aws_iam_role.app`, `aws_iam_instance_profile.app`, `aws_iam_role_policy_attachment.ssm` and `aws_iam_role_policy.app` in `app/iam.tf`.
+- **Key settings:** the managed `AmazonSSMManagedInstanceCore` policy (Session Manager), plus one inline policy where each statement is for one thing: read the **one** DB secret, read the **two** SSM parameters, an explicit **Deny** on every other parameter (the managed policy would otherwise allow all), `s3:GetObject` on the one bucket, write to the **one** log group (no `CreateLogGroup`, narrower than the managed CloudWatch agent policy), `cloudwatch:PutMetricData` only into the `CWAgent` namespace, and `ec2:DescribeTags` for the agent. The deployer is a separate IAM user or role, never the root account.
+- **Cost:** free. IAM is global.
+
+### Secrets Manager
+
+- **What it is:** a store for secrets such as database passwords.
+- **Used for:** the database username and password. RDS creates the secret itself (`manage_master_user_password`), so nobody types or sees the password, and it is not in the Terraform state. The app reads it at startup (`load_db_credentials` in `app.py`).
+- **Terraform:** no separate resource: it is created by `aws_db_instance.main`; its ARN comes out as `db_secret_arn` (`foundation/outputs.tf`) and the role's `ReadDatabaseSecret` statement in `app/iam.tf` allows reading exactly that secret.
+- **Key settings:** RDS rotates this password about every 7 days and the app reads it only at startup, so the service must be restarted after a rotation (see the runbook).
+- **Cost:** a small monthly charge per secret, which is why a stopped database still costs a little.
+
+### Systems Manager
+
+- **What it is:** a toolbox for managing servers. This project uses three parts.
+- **Parameter Store:** two **`SecureString`** parameters, `/<project>/recipient-hmac-key` (the key for recipient hashes) and `/<project>/app-password` (the login password), both generated by `random_password` and stored by `aws_ssm_parameter.recipient_hmac_key` and `aws_ssm_parameter.app_password` in `foundation/secrets.tf`. They live in the foundation so they survive app rebuilds. The app fetches them with `load_secret` at startup.
+- **Session Manager:** a shell on an instance **without SSH**: no port 22, no keys. It works through the `AmazonSSMManagedInstanceCore` attachment in `app/iam.tf`.
+- **Public AMI parameter:** `data.aws_ssm_parameter.al2023_arm64` in `app/compute.tf` reads `/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64`, so a new instance always gets the newest Amazon Linux 2023 ARM image.
+- **Cost:** free (standard parameters and Session Manager).
+
+### KMS
+
+- **What it is:** the service that holds the encryption keys other services use.
+- **Used for:** encryption everywhere in this project uses **AWS-managed keys**, so there is nothing to create, manage or pay for: `aws/rds` (database storage), `aws/ebs` (root volumes), `aws/ssm` (the two parameters), `aws/secretsmanager` (the DB secret) and the ElastiCache at-rest key. S3 uses its own `AES256` keys.
+- **Terraform:** nothing explicit. `storage_encrypted = true`, `encrypted = true`, `type = "SecureString"` and `at_rest_encryption_enabled = true` select them. That is also why `iam.tf` grants no `kms:Decrypt`: the AWS-managed keys' policies already allow it through those services. A customer-managed key would need that permission.
+- **Cost:** free for AWS-managed keys.
+
+### CloudWatch
+
+- **What it is:** AWS's monitoring service: metrics, logs, dashboards and alarms.
+- **Used for:** the whole of section 1.1 of the assignment (see [Monitoring](#monitoring-the-assignments-section-11-answered)). Every service above publishes metrics on its own (ALB, EC2, RDS, ElastiCache, CloudFront); the CloudWatch agent adds memory, disk and the app log.
+- **Terraform:** `app/monitoring.tf`: `aws_cloudwatch_log_group.app` (`/phishing-detector/app`, 7-day retention), `aws_cloudwatch_metric_alarm.unhealthy_hosts`, `.target_5xx` and `.high_cpu`, and `aws_cloudwatch_dashboard.app`. The agent config is `local.cloudwatch_agent_config`, installed and started by `user_data.sh.tftpl`.
+- **Key settings:** one **dashboard** with 15 metric widgets, an alarm-status widget and a Logs Insights widget, using `SEARCH` expressions so replaced instances appear without changes. **Three alarms** (unhealthy hosts above 0, more than 5 target 5xx in a minute, the busiest instance above 80% CPU for 5 minutes). The **agent** publishes `mem_used_percent` and root `disk used_percent` to the `CWAgent` namespace every 60 s and ships `/var/log/phishing-detector/app.log`, one log stream per instance. The CloudFront widget reads `us-east-1`.
+- **Cost:** small, and not in the design notes' table. The first dashboard and alarms fall in the free tier. Detailed EC2 monitoring and the agent's custom metrics are billed per metric, and logs per GB ingested (a few scan-id lines per scan here), so expect cents to a few dollars a month.
+
+### SNS
+
+- **What it is:** a notification service; here it sends an email.
+- **Used for:** optionally emailing when an alarm changes state.
+- **Terraform:** `aws_sns_topic.alarms` and `aws_sns_topic_subscription.alarm_email` in `app/monitoring.tf`, created only when the `alarm_email` variable is set (`count`). The alarms then use `alarm_actions` and `ok_actions`.
+- **Key settings:** AWS sends a confirmation link first, and nothing is delivered until it is clicked. With no `alarm_email`, the alarms only change state.
+- **Cost:** free at this volume.
+
+### STS
+
+- **What it is:** the service that hands out short-lived credentials.
+- **Used for:** the instances' temporary credentials. The instance role is assumed through STS (`sts:AssumeRole` in the role's trust policy, `app/iam.tf`), boto3 picks the credentials up from the instance metadata service, and they rotate on their own, so there are no access keys. The runbook also uses `aws sts get-caller-identity` to confirm the deployer is not the root account.
+- **Terraform:** only the role's trust policy.
+- **Cost:** free.
+
+### AWS Budgets
+
+- **What it is:** a spending alert.
+- **Used for:** the assignment's budget of $100. It is **not created by Terraform**: the runbook asks for a budget in the Billing console with alerts at $20 and $50 ([`terraform/README.md`](terraform/README.md#prerequisites)).
+- **Cost:** free for a couple of budgets.
+
+## 12. Design reasoning, tied to the code
 
 ### Security
 
@@ -653,12 +806,11 @@ State is local and gitignored, and the foundation's state holds the generated se
 | Rules in JSON | Rules in code or the database | Tunable and reviewable in one place. |
 | Local Terraform state | S3 backend | No bootstrap problem for a one-person demo. |
 
-**Cost** (rough, per day, everything running about **$2.35**): ALB $0.55, two instances $0.40, RDS $0.40, cache $0.35 (cannot be stopped), public IPv4 addresses $0.50, S3 and CloudFront about $0.
-Destroy the app stack after each session, stop RDS between sessions, keep a Budgets alert.
+**Cost:** about $2.35 a day with everything running; per-service figures are in [section 11](#11-aws-services-used). Destroy the app stack after each session, stop RDS between sessions, keep a Budgets alert.
 
 ---
 
-## 12. Run and deploy (short)
+## 13. Run and deploy (short)
 
 - **Locally:** `cp .env.example .env`, then `docker compose up --build`, open <http://localhost:8000> (user `admin`, password from `.env`).
   The CLI, tests, `psql` and the settings table are in [`docs/local-development.md`](docs/local-development.md).
@@ -668,7 +820,7 @@ Destroy the app stack after each session, stop RDS between sessions, keep a Budg
 
 ---
 
-## 13. Known limits, the Gmail add-on, screenshots
+## 14. Known limits, the Gmail add-on, screenshots
 
 **Known limits**
 

@@ -1,7 +1,7 @@
 # Screenshots
 
 **TODO:** no screenshots have been added yet. Save them here with these names, then link them from the
-[main README](../../README.md#13-known-limits-the-gmail-add-on-screenshots):
+[main README](../../README.md#14-known-limits-the-gmail-add-on-screenshots):
 
 | File | What it should show |
 |---|---|
