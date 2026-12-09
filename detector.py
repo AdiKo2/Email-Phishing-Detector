@@ -1012,9 +1012,14 @@ def check_wording(text: str, has_untrusted_link: bool, rules: dict) -> list[Find
                                  f'{category.capitalize()} wording: "{phrase}"'))
         asks_for_credentials = asks_for_credentials or (category == "credentials" and bool(phrases))
     room = rules["wording_max_points"]              # wording alone must not make an email suspicious
-    for i, f in enumerate(found):
-        found[i] = replace(f, points=min(f.points, room))
-        room -= found[i].points
+    # The cap goes to the heaviest phrases first, not to whichever category is
+    # listed first in the rules file (stable sort: ties keep their file order).
+    for i in sorted(range(len(found)), key=lambda i: -found[i].points):
+        allowed = min(found[i].points, room)
+        if allowed < found[i].points:               # still shown, so the reader sees it was found
+            found[i] = replace(found[i], points=allowed,
+                               detail=f"{found[i].detail} (wording limit reached)")
+        room -= allowed
     if asks_for_credentials and has_untrusted_link:
         found.append(finding("wording", "wording_with_link",
                              "Asks for credentials and includes an untrusted link", rules))

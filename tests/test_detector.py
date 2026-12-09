@@ -55,6 +55,29 @@ class ScoringTest(unittest.TestCase):
             total = sum(i["points"] for i in result["indicators"])
             self.assertEqual(result["scan"]["risk_score"], min(100, total))
 
+    def test_wording_cap_goes_to_the_strongest_phrases_first(self):
+        # Urgency comes first in the rules file but is worth less than credentials;
+        # it must not use up the wording cap before the heavier phrase gets its points.
+        result = scan(email_text("Urgent: act immediately. Enter your password."))
+        points = {i["detail"].split(" (")[0]: i["points"]
+                  for i in result["indicators"] if i["type"] == "wording"}
+        rules = detector.load_rules()
+        self.assertEqual(points['Credentials wording: "password"'],
+                         rules["wording"]["credentials"]["points"])
+        self.assertEqual(sum(points.values()), rules["wording_max_points"])
+
+    def test_phrases_past_the_wording_cap_are_labelled(self):
+        rules = detector.load_rules()
+        full = {f'{c.capitalize()} wording': w["points"] for c, w in rules["wording"].items()}
+        wording = [i for i in scan(SAMPLE)["indicators"]
+                   if i["type"] == "wording" and " wording: " in i["detail"]]
+        password = [i for i in wording if '"password"' in i["detail"]]
+        self.assertEqual(len(password), 1)
+        self.assertEqual(password[0]["points"], 0)
+        for item in wording:
+            capped = item["points"] < full[item["detail"].split(":")[0]]
+            self.assertEqual(item["detail"].endswith("(wording limit reached)"), capped, item)
+
     def test_one_weak_signal_stays_clean(self):
         result = scan(email_text("docs at http://example.org/"))
         self.assertEqual(result["scan"]["verdict"], "clean")
