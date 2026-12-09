@@ -292,7 +292,7 @@ class Email:
     parts: list[Message]        # the message and everything inside it
     text: str                   # visible text of all text parts
     links: list[Link]
-    attachments: list[str]      # file names
+    attachments: list[tuple[str, bytes]]    # (file name, first bytes of its content)
 
 
 class TolerantMessage(Message):
@@ -499,13 +499,17 @@ def parse_email(content: str) -> Email:
     parts: list[Message] = []
     texts: list[str] = []
     links: list[Link] = []
-    attachments: list[str] = []
+    attachments: list[tuple[str, bytes]] = []
 
     for part in all_parts(message):
         parts.append(part)
         name = attachment_name(part)
         if name:
-            attachments.append(name)
+            try:
+                head = (part.get_payload(decode=True) or b"")[:4]
+            except Exception:
+                head = b""
+            attachments.append((name, head))
         is_text = part.get_content_maintype() in ("text", "multipart", "message")
         if part.is_multipart() or not is_text:
             continue
@@ -1017,7 +1021,7 @@ def check_wording(text: str, has_untrusted_link: bool, rules: dict) -> list[Find
     return found
 
 
-def attachment_finding(name: str, rules: dict) -> Optional[Finding]:
+def attachment_finding(name: str, head: bytes, rules: dict) -> Optional[Finding]:
     # Windows ignores trailing dots and spaces, so "a.exe. " still runs.
     pieces = name.lower().rstrip(" .").split(".")
     if len(pieces) < 2:
@@ -1028,6 +1032,8 @@ def attachment_finding(name: str, rules: dict) -> Optional[Finding]:
     def make(rule: str, description: str) -> Finding:
         return finding("attachment", rule, f"{description}: {name}", rules)
 
+    if head.startswith((b"MZ", b"\x7fELF")) and ending not in kinds["executable"]:
+        return make("attachment_disguised", "Executable attachment disguised as a document")
     if ending in kinds["executable"]:
         if len(pieces) > 2 and pieces[-2].strip() in kinds["decoy"]:
             return make("attachment_disguised", "Executable attachment disguised as a document")
@@ -1041,8 +1047,8 @@ def attachment_finding(name: str, rules: dict) -> Optional[Finding]:
     return None
 
 
-def check_attachments(names: list[str], rules: dict) -> list[Finding]:
-    return [f for f in (attachment_finding(name, rules) for name in names) if f]
+def check_attachments(attachments: list[tuple[str, bytes]], rules: dict) -> list[Finding]:
+    return [f for f in (attachment_finding(name, head, rules) for name, head in attachments) if f]
 
 
 def check_history(sender_domain: Optional[str], history: Optional[SenderReputationRow],
