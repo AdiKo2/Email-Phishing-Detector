@@ -23,8 +23,7 @@ resource "aws_security_group" "app" {
 
 # --- Load balancer -----------------------------------------------------------
 
-# Only the addresses in allowed_cidrs reach the site: the app has no login,
-# and GET /scans shows recent senders and subjects.
+# The app has no login: only the addresses in allowed_cidrs reach the site.
 resource "aws_vpc_security_group_ingress_rule" "alb_http" {
   for_each = toset(var.allowed_cidrs)
 

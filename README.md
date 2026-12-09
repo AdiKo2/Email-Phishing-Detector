@@ -20,8 +20,7 @@ Open http://localhost:8000. The app creates its tables on startup.
 | Route | Purpose |
 |---|---|
 | `GET /` | Upload page |
-| `POST /analyze` | Multipart field `file`: a UTF-8 email, up to 5 MB |
-| `GET /scans` | The 20 most recent scans |
+| `POST /analyze` | Multipart field `file`: a UTF-8 email, up to 5 MB. The page shows the verdict, the indicators and `served_by` (the instance that answered) |
 | `GET /health` | 200 without touching the database (load balancer check) |
 
 Scan a file with curl:

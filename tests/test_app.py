@@ -221,9 +221,11 @@ class HttpTest(unittest.TestCase):
 
     def test_health_and_page(self):
         self.assertEqual(self.request("GET", "/health"), (200, b'{"status":"ok"}'))
-        status, page = self.request("GET", "/")
+        status, _ = self.request("GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn(b"/scans", page)
+
+    def test_there_is_no_scan_list(self):
+        self.assertEqual(self.request("GET", "/scans")[0], 404)
 
     def test_range_header_is_ignored(self):
         # FileResponse in this Starlette version parses crafted ranges very slowly.
@@ -352,12 +354,9 @@ class HttpTest(unittest.TestCase):
                                 (psycopg.errors.ProgramLimitExceeded(EMAIL), 500)):
             with self.subTest(type(error).__name__):
                 self.patch("save_scan", mock.Mock(side_effect=error))
-                self.patch("list_recent_scans", mock.Mock(side_effect=error))
                 status, body = self.upload(EMAIL.encode())
                 self.assertEqual(status, expected, body)
-                status, raw = self.request("GET", "/scans")
-                self.assertEqual(status, expected)
-                self.assertIn("detail", json.loads(raw))
+                self.assertIn("detail", body)
         self.assert_nothing_private_logged()
 
     def test_health_answers_while_scans_are_blocked(self):
@@ -474,14 +473,10 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(
             [self.count(t) for t in ("scans", "scan_indicators", "sender_reputation")], [0, 0, 0])
 
-    def test_recent_scans_survive_a_far_future_date_and_hide_the_hash(self):
+    def test_a_far_future_claimed_date_is_saved(self):
         app.apply_schema(self.settings)
         app.save_scan(self.settings, self.result(claimed_sent_at="9999-12-31T23:00:00-12:00"))
-        app.save_scan(self.settings, self.result(claimed_sent_at=None))
-        newest, oldest = app.list_recent_scans(self.settings, 20)
-        self.assertIsNone(newest["claimed_sent_at"])
-        self.assertTrue(oldest["claimed_sent_at"].startswith("10000-01-01T"))
-        self.assertNotIn("recipient_hash", newest)
+        self.assertEqual(self.count("scans"), 1)
 
 
 if __name__ == "__main__":

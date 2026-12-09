@@ -23,8 +23,6 @@
   </form>
   <p id="error" class="error"></p>
   <div id="results"></div>
-  <p id="history-error" class="error"></p>
-  <div id="history"></div>
 
   <script>
     function renderTable(name, rows) {
@@ -61,17 +59,6 @@
       throw new Error(detail || `Request failed (HTTP ${response.status}).`);
     }
 
-    async function showRecentScans() {
-      const error = document.getElementById("history-error");
-      try {
-        const scans = await requestJson("/scans");
-        document.getElementById("history").replaceChildren(renderTable("recent scans", scans));
-        error.textContent = "";
-      } catch (exc) {
-        error.textContent = `Could not load recent scans: ${exc.message}`;
-      }
-    }
-
     document.getElementById("form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const button = event.target.querySelector("button");
@@ -87,16 +74,15 @@
         const data = await requestJson("/analyze", { method: "POST", body });
         const summary = document.createElement("h2");
         summary.textContent = `Verdict: ${data.scan.verdict} (risk score ${data.scan.risk_score}/100)`;
-        results.append(summary, renderTable("indicators", data.indicators));
-        await showRecentScans();
+        const servedBy = document.createElement("p");
+        servedBy.textContent = `Served by: ${data.scan.served_by}`;
+        results.append(summary, servedBy, renderTable("indicators", data.indicators));
       } catch (exc) {
         error.textContent = exc.message;
       } finally {
         button.disabled = false;
       }
     });
-
-    showRecentScans();
   </script>
 </body>
 </html>

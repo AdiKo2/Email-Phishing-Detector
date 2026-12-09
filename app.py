@@ -37,7 +37,6 @@ INDEX_PATH = BASE_DIR / "static" / "index.html"
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_BODY_BYTES = MAX_FILE_BYTES + 64 * 1024  # the file plus its multipart framing
 TOO_LARGE_MESSAGE = "The file is too large (the limit is 5 MB)."
-RECENT_SCANS_LIMIT = 20
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -276,25 +275,6 @@ def update_sender_reputation(
     return to_reputation(row)
 
 
-def list_recent_scans(settings: Settings, limit: int) -> list[dict]:
-    # recipient_hash is left out on purpose: this list is public, and together with
-    # /analyze it would let anyone check whether a given address was targeted.
-    # claimed_sent_at comes from the sender and may be past year 9999, which Python
-    # cannot hold, so PostgreSQL formats it as text (to_json).
-    with connect(settings) as conn:
-        return conn.execute(
-            """
-            SELECT id, created_at, verdict, risk_score, sender_address, sender_domain,
-                   reply_to, subject, to_json(claimed_sent_at) AS claimed_sent_at,
-                   recipient_domain, source, served_by, duration_ms
-            FROM scans
-            ORDER BY created_at DESC, id DESC
-            LIMIT %s
-            """,
-            (limit,),
-        ).fetchall()
-
-
 # ===========================================================================
 # 3. Detector
 # ===========================================================================
@@ -439,11 +419,6 @@ async def health() -> dict:
 
 
 # The routes below are plain "def" so FastAPI runs their blocking work in threads.
-@app.get("/scans")
-def recent_scans(request: Request) -> list[dict]:
-    return list_recent_scans(request.app.state.settings, RECENT_SCANS_LIMIT)
-
-
 @app.post("/analyze")
 def analyze_upload(file: UploadFile, request: Request) -> dict:
     text = read_email_text(file)
