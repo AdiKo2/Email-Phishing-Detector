@@ -20,13 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 try:
     import psycopg
+    import redis.exceptions
     import uvicorn
     import app
 except ModuleNotFoundError:  # the packages are only installed in the Docker image
-    psycopg = uvicorn = app = None
+    psycopg = redis = uvicorn = app = None
 
 SETTINGS_VARS = ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD", "DB_SECRET_ARN",
-                 "RECIPIENT_HMAC_KEY", "RECIPIENT_HMAC_KEY_PARAM")
+                 "RECIPIENT_HMAC_KEY", "RECIPIENT_HMAC_KEY_PARAM", "CACHE_URL")
 LOCAL_ENV = {"DB_HOST": "h", "DB_PORT": "5432", "DB_NAME": "n", "DB_USER": "u",
              "DB_PASSWORD": "db-secret", "RECIPIENT_HMAC_KEY": "hmac-secret"}
 EMAIL = (
@@ -132,6 +133,102 @@ class InstanceIdTest(unittest.TestCase):
                 mock.patch.object(app.socket, "gethostname", return_value="laptop"), \
                 self.assertLogs("uvicorn.error", "WARNING"):
             self.assertEqual(app.read_instance_id(), "laptop")
+
+
+class FakeCache:
+    def __init__(self):
+        self.data = {}
+        self.ttls = {}
+        self.get = mock.Mock(side_effect=self.data.get)
+
+    def set(self, key, value, ex=None):
+        self.data[key] = value
+        self.ttls[key] = ex
+
+
+class BrokenCache:
+    def get(self, key):
+        raise redis.exceptions.ConnectionError("rep:secret-domain.example")
+
+    def set(self, key, value, ex=None):
+        raise redis.exceptions.ConnectionError("rep:secret-domain.example")
+
+
+@unittest.skipIf(app is None, "web packages not installed")
+class CacheTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in SETTINGS_VARS:
+            os.environ.pop(name, None)
+        self.row = app.detector.SenderReputationRow(
+            "example.com", 3, 1, "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00")
+        self.database = mock.Mock(return_value=self.row)
+        patcher = mock.patch.object(app, "read_sender_reputation", self.database)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.settings = fake_settings()
+
+    def test_no_cache_url_means_no_cache(self):
+        self.assertIsNone(app.open_cache(""))
+
+    def test_settings_read_cache_url(self):
+        os.environ.update(LOCAL_ENV)
+        with mock.patch.object(app, "read_instance_id", return_value="i-test"):
+            self.assertEqual(app.load_settings().cache_url, "")
+            os.environ["CACHE_URL"] = "redis://x:6379"
+            self.assertEqual(app.load_settings().cache_url, "redis://x:6379")
+
+    def test_miss_reads_database_and_fills_cache(self):
+        cache = FakeCache()
+        self.assertEqual(app.load_reputation(self.settings, cache, "example.com"), self.row)
+        self.assertEqual(json.loads(cache.data["rep:example.com"])["times_seen"], 3)
+        self.assertEqual(cache.ttls["rep:example.com"], 600)
+        self.database.assert_called_once()
+
+    def test_hit_skips_database(self):
+        cache = FakeCache()
+        app.load_reputation(self.settings, cache, "example.com")
+        self.assertEqual(app.load_reputation(self.settings, cache, "example.com"), self.row)
+        self.assertEqual(self.database.call_count, 1)
+
+    def test_broken_cache_falls_back_to_database(self):
+        with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+            row = app.load_reputation(self.settings, BrokenCache(), "secret-domain.example")
+        self.assertEqual(row, self.row)
+        self.assertTrue(logs.output)  # the get and the put each log a warning
+        self.assertNotIn("secret-domain", "\n".join(logs.output))
+
+    def test_garbage_value_is_a_miss(self):
+        for garbage in ("not json", '{"x": 1}'):
+            with self.subTest(garbage):
+                cache = FakeCache()
+                cache.data["rep:example.com"] = garbage
+                self.assertEqual(app.load_reputation(self.settings, cache, "example.com"), self.row)
+
+    def test_no_domain_touches_nothing(self):
+        cache = FakeCache()
+        self.assertIsNone(app.load_reputation(self.settings, cache, None))
+        cache.get.assert_not_called()
+        self.database.assert_not_called()
+
+    def test_save_writes_through(self):
+        def save(settings, result):
+            return replace(result, sender_reputation=reputation)
+
+        self.database.return_value = None
+        for reputation in (replace(self.row, sender_domain="evil-sender.example", times_seen=5),
+                           None):
+            with self.subTest(reputation=reputation), \
+                    mock.patch.object(app, "save_scan", side_effect=save):
+                cache = FakeCache()
+                app.scan_email(self.settings, EMAIL, cache)
+                if reputation:
+                    cached = json.loads(cache.data["rep:evil-sender.example"])
+                    self.assertEqual(cached["times_seen"], 5)
+                else:
+                    self.assertEqual(cache.data, {})
 
 
 class LogCapture(logging.Handler):
@@ -254,6 +351,14 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(body["scan"]["served_by"], "i-test")
         self.assertEqual(self.history_requests, ["evil-sender.example"])
         self.assertIn("scan saved id=41", "\n".join(self.logs.lines))
+        self.assert_nothing_private_logged()
+
+    def test_analyze_works_with_broken_cache(self):
+        old_cache = app.app.state.cache
+        app.app.state.cache = BrokenCache()
+        self.addCleanup(setattr, app.app.state, "cache", old_cache)
+        status, body = self.upload(EMAIL.encode())
+        self.assertEqual(status, 200, body)
         self.assert_nothing_private_logged()
 
     def test_stored_history_is_scored(self):

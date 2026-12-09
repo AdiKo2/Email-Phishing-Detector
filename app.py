@@ -1,6 +1,6 @@
 """The web side of the phishing detector (see docs/app-structure.md).
 
-Sections: 1. settings and secrets, 2. database, 3. detector, 4. HTTP.
+Sections: 1. settings and secrets, 2. database, 3. cache, 4. detector, 5. HTTP.
 The detection logic itself lives in detector.py.
 
 Never log email addresses, subjects or content. Log scan ids only.
@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import psycopg
+import redis
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -63,6 +64,7 @@ class Settings:
     db_password: str = field(repr=False)   # repr=False keeps secrets out of logs
     hmac_key: bytes = field(repr=False)
     served_by: str
+    cache_url: str = ""   # empty means no cache
 
 
 def load_settings() -> Settings:
@@ -75,6 +77,7 @@ def load_settings() -> Settings:
         db_password=db_password,
         hmac_key=load_hmac_key(),
         served_by=read_instance_id(),
+        cache_url=os.getenv("CACHE_URL", ""),
     )
 
 
@@ -276,7 +279,69 @@ def update_sender_reputation(
 
 
 # ===========================================================================
-# 3. Detector
+# 3. Cache (optional; see docs/aws-structure.md, "ElastiCache")
+#
+# Each sender domain's sender_reputation row, under "rep:<domain>". The cache
+# only saves database reads, so any cache problem is a miss, never an error.
+# ===========================================================================
+
+CACHE_TTL_SECONDS = 600
+CACHE_TIMEOUT_SECONDS = 0.5
+
+
+def open_cache(url: str) -> Optional[redis.Redis]:
+    """No url means no cache. redis-py connects on first use, so this cannot fail startup."""
+    if not url:
+        return None
+    return redis.Redis.from_url(
+        url,
+        socket_timeout=CACHE_TIMEOUT_SECONDS,
+        socket_connect_timeout=CACHE_TIMEOUT_SECONDS,
+        decode_responses=True,
+    )
+
+
+def cache_key(domain: str) -> str:
+    return "rep:" + domain
+
+
+def cache_get_reputation(cache, domain: str) -> Optional[detector.SenderReputationRow]:
+    if cache is None:
+        return None
+    try:
+        value = cache.get(cache_key(domain))
+        return detector.SenderReputationRow(**json.loads(value)) if value else None
+    except Exception as exc:  # a timeout and an unreadable value are both just a miss
+        # The type only: the message can contain the key, which holds the domain.
+        logger.warning("cache unavailable (%s); using the database", type(exc).__name__)
+        return None
+
+
+def cache_put_reputation(cache, row: detector.SenderReputationRow) -> None:
+    if cache is None:
+        return
+    try:
+        cache.set(cache_key(row.sender_domain), json.dumps(asdict(row)), ex=CACHE_TTL_SECONDS)
+    except Exception as exc:
+        logger.warning("cache unavailable (%s); using the database", type(exc).__name__)
+
+
+def load_reputation(
+    settings: Settings, cache, domain: Optional[str]
+) -> Optional[detector.SenderReputationRow]:
+    """Cache-aside read: the cache first, then the database (filling the cache)."""
+    if not domain:
+        return None
+    row = cache_get_reputation(cache, domain)
+    if row is None:
+        row = read_sender_reputation(settings, domain)
+        if row is not None:
+            cache_put_reputation(cache, row)
+    return row
+
+
+# ===========================================================================
+# 4. Detector
 # ===========================================================================
 
 HistoryLoader = Callable[[Optional[str]], Optional[detector.SenderReputationRow]]
@@ -295,10 +360,10 @@ def run_detector(text: str, hmac_key: bytes, load_history: HistoryLoader) -> det
     return detector.analyze(text, hmac_key, history=history)
 
 
-def scan_email(settings: Settings, text: str) -> detector.ScanResult:
+def scan_email(settings: Settings, text: str, cache=None) -> detector.ScanResult:
     """Analyze one email and store the result. The email itself is never stored."""
     started = time.perf_counter()
-    result = run_detector(text, settings.hmac_key, partial(read_sender_reputation, settings))
+    result = run_detector(text, settings.hmac_key, partial(load_reputation, settings, cache))
     # Two fields only the web side knows: which instance this is (the detector has
     # no AWS access), and the full time including the history lookup.
     scan = replace(
@@ -306,11 +371,15 @@ def scan_email(settings: Settings, text: str) -> detector.ScanResult:
         served_by=settings.served_by,
         duration_ms=round((time.perf_counter() - started) * 1000),
     )
-    return save_scan(settings, replace(result, scan=scan))
+    saved = save_scan(settings, replace(result, scan=scan))
+    # Write-through: the next scan of this sender, on any instance, is a cache hit.
+    if saved.sender_reputation is not None:
+        cache_put_reputation(cache, saved.sender_reputation)
+    return saved
 
 
 # ===========================================================================
-# 4. HTTP
+# 5. HTTP
 # ===========================================================================
 
 
@@ -354,6 +423,7 @@ async def lifespan(app: FastAPI):
     detector.load_rules()  # a broken rules file should stop startup, not every scan
     app.state.settings = load_settings()
     apply_schema(app.state.settings)
+    app.state.cache = open_cache(app.state.settings.cache_url)
     yield
 
 
@@ -423,7 +493,7 @@ async def health() -> dict:
 def analyze_upload(file: UploadFile, request: Request) -> dict:
     text = read_email_text(file)
     try:
-        saved = scan_email(request.app.state.settings, text)
+        saved = scan_email(request.app.state.settings, text, request.app.state.cache)
     except psycopg.Error:
         raise  # handle_database_error answers
     except Exception as exc:
