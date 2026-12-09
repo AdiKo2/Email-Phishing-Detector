@@ -546,13 +546,13 @@ class LastReviewTest(unittest.TestCase):
 
 
 class AttachmentTest(unittest.TestCase):
-    def attachment_result(self, filename):
+    def attachment_result(self, filename, payload="aGk="):
         text = (
             "From: a@example.org\nContent-Type: multipart/mixed; boundary=x\n\n"
             "--x\nContent-Type: text/plain\n\nhi\n"
             "--x\nContent-Type: application/octet-stream\n"
             f'Content-Disposition: attachment; filename="{filename}"\n'
-            "Content-Transfer-Encoding: base64\n\nTVo=\n--x--\n"
+            "Content-Transfer-Encoding: base64\n\n" + payload + "\n--x--\n"
         )
         return scan(text)
 
@@ -560,6 +560,11 @@ class AttachmentTest(unittest.TestCase):
         result = self.attachment_result("invoice.pdf.exe")
         self.assertTrue(found(result, "attachment", "invoice.pdf.exe"))
         self.assertEqual(result["scan"]["verdict"], "phishing")
+
+    def test_disguised_by_content(self):
+        result = self.attachment_result("invoice.pdf", "TVqQAAMA")      # starts with "MZ"
+        self.assertTrue(found(result, "attachment", "disguised"))
+        self.assertEqual(details(self.attachment_result("a.pdf", "JVBERi0x"), "attachment"), [])
 
     def test_other_risky_types(self):
         for name in ("a.js", "a.docm", "a.html", "a.zip", "a.EXE. ",
