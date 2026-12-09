@@ -37,8 +37,8 @@ Run the CLI inside the image (no database needed). Mount the samples, which are 
 docker compose run --rm --no-deps -v "$PWD/samples:/samples:ro" app python detector.py /samples/phishing.eml
 ```
 
-Run the tests inside the image. Without `--no-deps` the database and cache tests run too
-(the database tests create and drop their own database):
+Run the tests inside the image. The database and cache tests run only when Postgres and Valkey are up, so not with
+`--no-deps` (the database tests create and drop their own database):
 
 ```sh
 docker compose run --rm --no-deps -v "$PWD/tests:/app/tests:ro" -v "$PWD/samples:/app/samples:ro" app python -m unittest discover -s tests

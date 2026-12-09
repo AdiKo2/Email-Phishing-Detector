@@ -173,6 +173,12 @@ class CacheTest(unittest.TestCase):
     def test_no_cache_url_means_no_cache(self):
         self.assertIsNone(app.open_cache(""))
 
+    def test_bad_cache_url_means_no_cache(self):
+        with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+            self.assertIsNone(app.open_cache("valkey://x"))
+        self.assertTrue(logs.output)
+        self.assertNotIn("valkey://x", "\n".join(logs.output))
+
     def test_settings_read_cache_url(self):
         os.environ.update(LOCAL_ENV)
         with mock.patch.object(app, "read_instance_id", return_value="i-test"):
@@ -201,7 +207,10 @@ class CacheTest(unittest.TestCase):
         self.assertNotIn("secret-domain", "\n".join(logs.output))
 
     def test_garbage_value_is_a_miss(self):
-        for garbage in ("not json", '{"x": 1}'):
+        wrong_types = ('{"sender_domain":"example.com","times_seen":null,"times_flagged":0,'
+                       '"first_seen":"2026-01-01T00:00:00+00:00",'
+                       '"last_seen":"2026-01-01T00:00:00+00:00"}')
+        for garbage in ("not json", '{"x": 1}', wrong_types):
             with self.subTest(garbage):
                 cache = FakeCache()
                 cache.data["rep:example.com"] = garbage
@@ -357,8 +366,13 @@ class HttpTest(unittest.TestCase):
         old_cache = app.app.state.cache
         app.app.state.cache = BrokenCache()
         self.addCleanup(setattr, app.app.state, "cache", old_cache)
+        self.reputation = app.detector.SenderReputationRow(
+            "evil-sender.example", 4, 3, "2026-01-01T00:00:00+00:00", "2026-02-01T00:00:00+00:00")
         status, body = self.upload(EMAIL.encode())
         self.assertEqual(status, 200, body)
+        # The history came from the database fallback.
+        self.assertEqual(self.history_requests, ["evil-sender.example"])
+        self.assertEqual([i["type"] for i in body["indicators"]].count("history"), 1)
         self.assert_nothing_private_logged()
 
     def test_stored_history_is_scored(self):
@@ -584,10 +598,22 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.count("scans"), 1)
 
 
-@unittest.skipIf(app is None or not os.getenv("CACHE_URL"), "no cache configured")
+def reachable_cache():
+    """A client for the compose cache, or None when it cannot be reached."""
+    if app is None or not os.getenv("CACHE_URL"):
+        return None
+    cache = app.open_cache(os.environ["CACHE_URL"])
+    try:
+        cache.ping()
+    except redis.exceptions.RedisError:
+        return None
+    return cache
+
+
+@unittest.skipIf(reachable_cache() is None, "no cache reachable")
 class CacheIntegrationTest(unittest.TestCase):
     def test_round_trip_with_ttl(self):
-        cache = app.open_cache(os.environ["CACHE_URL"])
+        cache = reachable_cache()
         self.addCleanup(cache.delete, app.cache_key("it-test.example"))
         row = app.detector.SenderReputationRow("it-test.example", 3, 1,
                                                "2026-01-01T00:00:00+00:00",

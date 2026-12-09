@@ -26,6 +26,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from python_multipart.multipart import parse_options_header
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 from starlette.datastructures import Headers
 from starlette.formparsers import MultiPartParser
 
@@ -293,12 +295,20 @@ def open_cache(url: str) -> Optional[redis.Redis]:
     """No url means no cache. redis-py connects on first use, so this cannot fail startup."""
     if not url:
         return None
-    return redis.Redis.from_url(
-        url,
-        socket_timeout=CACHE_TIMEOUT_SECONDS,
-        socket_connect_timeout=CACHE_TIMEOUT_SECONDS,
-        decode_responses=True,
-    )
+    try:
+        return redis.Redis.from_url(
+            url,
+            socket_timeout=CACHE_TIMEOUT_SECONDS,
+            socket_connect_timeout=CACHE_TIMEOUT_SECONDS,
+            # No retries, so each failing call costs at most one 0.5 s timeout,
+            # whatever the library default is.
+            retry=Retry(NoBackoff(), 0),
+            decode_responses=True,
+        )
+    except Exception as exc:  # a malformed CACHE_URL must not stop startup
+        # The type only: the message can contain the url, which may hold a password.
+        logger.warning("cache disabled, bad CACHE_URL (%s)", type(exc).__name__)
+        return None
 
 
 def cache_key(domain: str) -> str:
@@ -310,7 +320,13 @@ def cache_get_reputation(cache, domain: str) -> Optional[detector.SenderReputati
         return None
     try:
         value = cache.get(cache_key(domain))
-        return detector.SenderReputationRow(**json.loads(value)) if value else None
+        if not value:
+            return None
+        row = detector.SenderReputationRow(**json.loads(value))
+        # A value with the wrong types would fail later in scoring: that is a miss too.
+        counts = isinstance(row.times_seen, int) and isinstance(row.times_flagged, int)
+        texts = all(isinstance(v, str) for v in (row.sender_domain, row.first_seen, row.last_seen))
+        return row if counts and texts else None
     except Exception as exc:  # a timeout and an unreadable value are both just a miss
         # The type only: the message can contain the key, which holds the domain.
         logger.warning("cache unavailable (%s); using the database", type(exc).__name__)

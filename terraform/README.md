@@ -35,7 +35,7 @@ aws configure set region eu-north-1
 
 ## Deploy
 
-Foundation first (once, about 20-25 minutes because of RDS and the cache):
+Foundation first (once, about 15 minutes; RDS and the cache are created in parallel):
 
 ```bash
 terraform -chdir=terraform/foundation init
@@ -44,6 +44,9 @@ terraform -chdir=terraform/foundation init
 ```bash
 terraform -chdir=terraform/foundation apply
 ```
+
+An existing foundation must be applied again (to create the cache and its outputs)
+before the next `app` apply, otherwise the app plan fails with "Unsupported attribute".
 
 Then the app (about 3-5 minutes, mostly the load balancer). First say who may
 open the site: copy `terraform/app/terraform.tfvars.example` to
