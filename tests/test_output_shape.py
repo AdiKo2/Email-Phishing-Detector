@@ -34,7 +34,7 @@ class OutputShapeTest(unittest.TestCase):
         result = scan(SAMPLE, history=never_seen("paypa1-alerts.xyz"))
         self.assertEqual(list(result), ["scan", "indicators", "sender_reputation"])
         self.assertEqual(list(result["scan"]), SCAN_COLUMNS)
-        self.assertEqual(list(result["sender_reputation"]), REPUTATION_COLUMNS)
+        self.assertEqual(list(asdict(never_seen("x"))), REPUTATION_COLUMNS)
         self.assertTrue(result["indicators"])
         for row in result["indicators"]:
             self.assertEqual(list(row), INDICATOR_COLUMNS)
