@@ -20,7 +20,7 @@ import stat
 import sys
 import time
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email import message_from_string
 from email.errors import HeaderParseError
@@ -116,7 +116,7 @@ def never_seen(sender_domain: str) -> SenderReputationRow:
 REQUIRED_RULES = (
     "thresholds", "points", "brands", "trusted_domains", "free_mail_domains",
     "blocked_domains", "suspicious_tlds", "url_shorteners", "max_subdomains",
-    "attachment_extensions", "wording",
+    "attachment_extensions", "wording", "wording_max_points",
 )
 
 
@@ -964,7 +964,7 @@ def check_web_link(link: Link, parts: SplitResult, rules: dict) -> list[Finding]
     return found
 
 
-def check_links(links: list[Link], rules: dict) -> tuple[list[Finding], bool]:
+def check_links(links: list[Link], rules: dict, sender_domain: Optional[str] = None) -> tuple[list[Finding], bool]:
     """(findings, whether any link leads to an untrusted place)."""
     found: list[Finding] = []
     has_untrusted_link = False
@@ -983,7 +983,9 @@ def check_links(links: list[Link], rules: dict) -> tuple[list[Finding], bool]:
         parts = split_url(link.url)
         if parts is None:
             continue
-        if not is_listed(host_of(parts), rules["trusted_domains"]):
+        host = host_of(parts)
+        if not is_listed(host, rules["trusted_domains"]) and not (
+                sender_domain and registrable_domain(host) == registrable_domain(sender_domain)):
             has_untrusted_link = True
         found.extend(check_web_link(link, parts, rules))
     return found, has_untrusted_link
@@ -1005,6 +1007,10 @@ def check_wording(text: str, has_untrusted_link: bool, rules: dict) -> list[Find
             found.append(Finding("wording", f"wording:{phrase}", wording["points"],
                                  f'{category.capitalize()} wording: "{phrase}"'))
         asks_for_credentials = asks_for_credentials or (category == "credentials" and bool(phrases))
+    room = rules["wording_max_points"]              # wording alone must not make an email suspicious
+    for i, f in enumerate(found):
+        found[i] = replace(f, points=min(f.points, room))
+        room -= found[i].points
     if asks_for_credentials and has_untrusted_link:
         found.append(finding("wording", "wording_with_link",
                              "Asks for credentials and includes an untrusted link", rules))
@@ -1141,7 +1147,7 @@ def analyze(text: str, hmac_key: Union[bytes, str],
     subject = header_text(email.headers, "Subject") or ""
     sent_at = parse_sent_at(header_text(email.headers, "Date"))
 
-    link_findings, has_untrusted_link = check_links(email.links + urls_in(subject), rules)
+    link_findings, has_untrusted_link = check_links(email.links + urls_in(subject), rules, sender_domain)
     findings = [
         *check_sender(display_name, sender, rules),
         *check_headers(email, sender, reply_to, sent_at, now, rules),
