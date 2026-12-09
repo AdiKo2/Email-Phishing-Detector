@@ -1144,6 +1144,11 @@ def analyze(text: str, hmac_key: Union[bytes, str],
     recipients = recipient_addresses(content, email, {sender, reply_to})
     recipient = mailbox(email.headers, "To")[1]
     sender_domain = domain_of(sender)
+    # The recipient's own organisation is a brand too, for this scan only.
+    own = registrable_domain(domain_of(recipient) or "")
+    if own and not is_listed(own, rules["free_mail_domains"]):
+        rules = {**rules, "brands": [*rules["brands"], own.split(".")[0]],
+                 "trusted_domains": [*rules["trusted_domains"], own]}
     subject = header_text(email.headers, "Subject") or ""
     sent_at = parse_sent_at(header_text(email.headers, "Date"))
 
