@@ -3,6 +3,7 @@
 The database tests run only when a PostgreSQL server is reachable (see README);
 they use their own temporary database.
 """
+import asyncio
 import base64
 import http.client
 import io
@@ -156,6 +157,26 @@ class LoginCheckTest(unittest.TestCase):
 
 
 @unittest.skipIf(app is None, "web packages not installed")
+class LoginGuardScopeTest(unittest.TestCase):
+    def drive(self, scope):
+        inner, sent = mock.AsyncMock(), []
+
+        async def send(message):
+            sent.append(message)
+
+        asyncio.run(app.LoginGuard(inner)(scope, mock.AsyncMock(), send))
+        return inner, sent
+
+    def test_websocket_is_closed_without_calling_the_app(self):
+        inner, sent = self.drive({"type": "websocket", "path": "/ws"})
+        inner.assert_not_called()
+        self.assertEqual(sent, [{"type": "websocket.close", "code": 1008}])
+
+    def test_lifespan_passes_through(self):
+        inner, _ = self.drive({"type": "lifespan"})
+        inner.assert_called_once()
+
+
 class InstanceIdTest(unittest.TestCase):
     def test_reads_id_with_a_session_token(self):
         opener = mock.Mock()
@@ -376,6 +397,15 @@ class HttpTest(unittest.TestCase):
 
     def test_health_needs_no_login(self):
         self.assertEqual(self.request("GET", "/health", auth=None), (200, b'{"status":"ok"}'))
+
+    def test_head_health_needs_no_login(self):
+        self.assertEqual(self.request("HEAD", "/health", auth=None)[0], 200)
+
+    def test_health_ignores_a_bad_authorization_header(self):
+        status, _ = self.request("GET", "/health", headers={"Authorization": "Basic !!!"},
+                                 auth=None)
+        self.assertEqual(status, 200)
+        self.assertFalse(any("login failed" in line for line in self.logs.lines))
 
     def test_every_other_path_needs_login(self):
         for method, path in (("GET", "/"), ("GET", "/nope"), ("GET", "/docs"),

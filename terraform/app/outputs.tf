@@ -1,5 +1,5 @@
 output "site_url" {
-  description = "The site. Log in as admin with the password from: terraform -chdir=../foundation output -raw app_password. The first load can take a few minutes after apply (CloudFront deploying, instances booting)."
+  description = "The site. Log in as admin with the password from the repo root: terraform -chdir=terraform/foundation output -raw app_password. The first load can take a few minutes after apply (CloudFront deploying, instances booting)."
   value       = "https://${aws_cloudfront_distribution.app.domain_name}"
 }
 

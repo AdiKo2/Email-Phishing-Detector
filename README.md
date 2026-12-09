@@ -17,7 +17,7 @@ cp .env.example .env              # dev-only credentials; .env is gitignored
 docker compose up --build
 ```
 
-Open http://localhost:8000. The browser asks for a login: user `admin`, password `APP_PASSWORD` from `.env`. The app creates its tables on startup.
+Open http://localhost:8000. The browser asks for a login: user `admin`, password `APP_PASSWORD` from `.env`. The app creates its tables on startup. If your `.env` predates the login, add `APP_PASSWORD` from `.env.example`: the app refuses to start without it.
 
 | Route | Purpose |
 |---|---|

@@ -43,8 +43,8 @@ resource "aws_lb_listener" "http" {
   port              = 80
   protocol          = "HTTP"
 
-  # Anything without the secret header (including the health check's own
-  # probes, which go to the targets directly) is refused.
+  # Anything without the secret header is refused. The target group's health
+  # check probes go to the targets directly, so this listener does not affect them.
   default_action {
     type = "fixed-response"
 

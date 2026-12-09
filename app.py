@@ -423,8 +423,12 @@ class UploadGuard:
         self.max_bytes = max_bytes
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":  # websocket: the app has none, and none is logged in
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
             return
 
         # A large urlencoded form takes seconds to parse on the event loop, which
@@ -479,8 +483,12 @@ class LoginGuard:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":  # websocket: the app has none, and none is logged in
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
             return
 
         async def send_no_store(message):
@@ -577,7 +585,7 @@ def serve_ui() -> HTMLResponse:
 
 
 # async: answered directly, even when all worker threads are busy with scans.
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health() -> dict:
     # Deliberately does not touch the database (ALB health check).
     return {"status": "ok"}
