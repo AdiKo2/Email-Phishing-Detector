@@ -659,5 +659,5 @@ The generated secrets live there too, and the disposable, costly parts (load bal
 **Gmail add-on: not built.** It would be a small Apps Script add-on that sends the open message to the same `POST /analyze` (the `source` column already allows `gmail`).
 It needs HTTPS, which CloudFront provides, and authentication from Google's servers, for example a shared-secret header next to the login. No new backend would be needed.
 
-**Screenshots:** none yet. **TODO:** add `site-result.png`, `dashboard.png`, `alarms.png`, `logs.png` and `terraform-apply.png` to
+**Screenshots:** none yet. **TODO:** add `site-result.png`, `dashboard.png`, `alarms.png` and `logs.png` to
 [`docs/screenshots/`](docs/screenshots/README.md) (names and contents are listed there), then show them here. Blur hostnames and never show the password.

@@ -9,6 +9,5 @@
 | `dashboard.png` | The CloudWatch dashboard: health, CPU, memory, requests, errors |
 | `alarms.png` | The three alarms, ideally one in the `In alarm` state during the stopped-app exercise |
 | `logs.png` | CloudWatch Logs for `/phishing-detector/app` (scan ids only) |
-| `terraform-apply.png` | The end of `terraform apply` with its outputs |
 
 
