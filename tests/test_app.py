@@ -177,6 +177,7 @@ class LoginGuardScopeTest(unittest.TestCase):
         inner.assert_called_once()
 
 
+@unittest.skipIf(app is None, "web packages not installed")
 class InstanceIdTest(unittest.TestCase):
     def test_reads_id_with_a_session_token(self):
         opener = mock.Mock()
