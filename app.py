@@ -5,10 +5,13 @@ The detection logic itself lives in detector.py.
 
 Never log email addresses, subjects or content. Log scan ids only.
 """
+import base64
+import binascii
 import http.client
 import json
 import logging
 import os
+import secrets
 import socket
 import time
 import traceback
@@ -51,6 +54,7 @@ logger = logging.getLogger("uvicorn.error")
 # Local: everything comes from environment variables (.env via Docker Compose).
 # AWS:   DB_SECRET_ARN            -> DB user and password from Secrets Manager
 #        RECIPIENT_HMAC_KEY_PARAM -> HMAC key from SSM Parameter Store
+#        APP_PASSWORD_PARAM       -> the login password from SSM Parameter Store
 # There is deliberately no handling of password rotation: restart the app.
 # ===========================================================================
 
@@ -67,6 +71,7 @@ class Settings:
     hmac_key: bytes = field(repr=False)
     served_by: str
     cache_url: str = ""   # empty means no cache
+    app_password: str = field(default="", repr=False)   # the login password
 
 
 def load_settings() -> Settings:
@@ -80,6 +85,7 @@ def load_settings() -> Settings:
         hmac_key=load_hmac_key(),
         served_by=read_instance_id(),
         cache_url=os.getenv("CACHE_URL", ""),
+        app_password=load_app_password(),
     )
 
 
@@ -115,20 +121,30 @@ def load_db_credentials() -> tuple[str, str]:
     return user, password
 
 
-def load_hmac_key() -> bytes:
-    parameter = os.getenv("RECIPIENT_HMAC_KEY_PARAM")
+def load_secret(local_name: str, param_name: str, what: str) -> str:
+    """A secret from SSM when `param_name` is set, else from the environment."""
+    parameter = os.getenv(param_name)
     if not parameter:
-        return require_env("RECIPIENT_HMAC_KEY").encode("utf-8")
+        return require_env(local_name)
     try:
         response = aws_client("ssm").get_parameter(Name=parameter, WithDecryption=True)
         value = response["Parameter"]["Value"]
-        if not value:  # an empty key would make recipient_hash guessable
+        if not value:  # an empty secret would be guessable
             raise ValueError("empty value")
     except Exception as exc:
+        # "from None" because the original error could quote the secret.
         raise RuntimeError(
-            f"Could not read the HMAC key from SSM Parameter Store ({type(exc).__name__})"
+            f"Could not read {what} from SSM Parameter Store ({type(exc).__name__})"
         ) from None
-    return value.encode("utf-8")
+    return value
+
+
+def load_hmac_key() -> bytes:
+    return load_secret("RECIPIENT_HMAC_KEY", "RECIPIENT_HMAC_KEY_PARAM", "the HMAC key").encode("utf-8")
+
+
+def load_app_password() -> str:
+    return load_secret("APP_PASSWORD", "APP_PASSWORD_PARAM", "the app password")
 
 
 def read_instance_id() -> str:
@@ -433,6 +449,66 @@ class UploadGuard:
         await self.app(scope, counting_receive, send)
 
 
+LOGIN_USER = b"admin"
+LOGIN_CHALLENGE = 'Basic realm="Phishing Detector", charset="UTF-8"'
+
+
+def check_login(authorization: Optional[str], password: str) -> bool:
+    """True for a valid HTTP Basic header of the one user. Never raises."""
+    if not authorization or not password:  # an empty password accepts nothing
+        return False
+    try:
+        scheme, _, encoded = authorization.partition(" ")
+        if scheme.lower() != "basic":
+            return False
+        decoded = base64.b64decode(encoded.strip(), validate=True).decode("utf-8")
+        user, separator, given = decoded.partition(":")
+        if not separator:
+            return False
+    except (ValueError, binascii.Error):  # includes UnicodeDecodeError
+        return False
+    user_ok = secrets.compare_digest(user.encode("utf-8"), LOGIN_USER)
+    password_ok = secrets.compare_digest(given.encode("utf-8"), password.encode("utf-8"))
+    return user_ok and password_ok
+
+
+class LoginGuard:
+    """Refuse every request without a valid login, except GET/HEAD /health."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_no_store(message):
+            if message["type"] == "http.response.start":
+                headers = [(name, value) for name, value in message.get("headers", [])
+                           if name.lower() != b"cache-control"]
+                headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        if scope["method"] in ("GET", "HEAD") and scope["path"] == "/health":
+            await self.app(scope, receive, send_no_store)
+            return
+
+        authorization = Headers(scope=scope).get("authorization")
+        password = scope["app"].state.settings.app_password
+        if not check_login(authorization, password):
+            if authorization is not None:  # no header is just the browser's first request
+                logger.warning("login failed")
+            refusal = JSONResponse(
+                {"detail": "Login required."}, status_code=401,
+                headers={"WWW-Authenticate": LOGIN_CHALLENGE})
+            await refusal(scope, receive, send_no_store)
+            return
+
+        await self.app(scope, receive, send_no_store)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Any failure here stops the app: better than serving with missing secrets.
@@ -451,6 +527,9 @@ app = FastAPI(
     openapi_url=None,
 )
 app.add_middleware(UploadGuard, max_bytes=MAX_BODY_BYTES)
+# Added last, so it is the outermost: a request without a login is refused
+# before UploadGuard or FastAPI read its body.
+app.add_middleware(LoginGuard)
 # Starlette moves uploads over 1 MB to a temp file. The raw email must never be
 # written to disk, so keep every accepted upload in memory.
 MultiPartParser.max_file_size = MAX_BODY_BYTES

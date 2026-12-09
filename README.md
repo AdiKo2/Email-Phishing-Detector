@@ -17,18 +17,18 @@ cp .env.example .env              # dev-only credentials; .env is gitignored
 docker compose up --build
 ```
 
-Open http://localhost:8000. The app creates its tables on startup.
+Open http://localhost:8000. The browser asks for a login: user `admin`, password `APP_PASSWORD` from `.env`. The app creates its tables on startup.
 
 | Route | Purpose |
 |---|---|
 | `GET /` | Upload page |
 | `POST /analyze` | Multipart field `file`: a UTF-8 email, up to 5 MB. The page shows the verdict, the indicators and `served_by` (the instance that answered) |
-| `GET /health` | 200 without touching the database (load balancer check) |
+| `GET /health` | 200 without touching the database (load balancer check). The only route open without a login |
 
 Scan a file with curl:
 
 ```sh
-curl -F file=@samples/phishing.eml http://localhost:8000/analyze
+curl -u admin:dev-only-login-password -F file=@samples/phishing.eml http://localhost:8000/analyze
 ```
 
 Run the CLI inside the image (no database needed). Mount the samples, which are not in the image:

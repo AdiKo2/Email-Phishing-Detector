@@ -3,6 +3,7 @@
 The database tests run only when a PostgreSQL server is reachable (see README);
 they use their own temporary database.
 """
+import base64
 import http.client
 import io
 import json
@@ -27,9 +28,11 @@ except ModuleNotFoundError:  # the packages are only installed in the Docker ima
     psycopg = redis = uvicorn = app = None
 
 SETTINGS_VARS = ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD", "DB_SECRET_ARN",
-                 "RECIPIENT_HMAC_KEY", "RECIPIENT_HMAC_KEY_PARAM", "CACHE_URL")
+                 "RECIPIENT_HMAC_KEY", "RECIPIENT_HMAC_KEY_PARAM", "APP_PASSWORD", "APP_PASSWORD_PARAM",
+                 "CACHE_URL")
 LOCAL_ENV = {"DB_HOST": "h", "DB_PORT": "5432", "DB_NAME": "n", "DB_USER": "u",
-             "DB_PASSWORD": "db-secret", "RECIPIENT_HMAC_KEY": "hmac-secret"}
+             "DB_PASSWORD": "db-secret", "RECIPIENT_HMAC_KEY": "hmac-secret",
+             "APP_PASSWORD": "login-secret"}
 EMAIL = (
     "From: Support <alerts@evil-sender.example>\n"
     "To: jane.doe@victim.example\n"
@@ -41,7 +44,8 @@ PRIVATE_WORDS = ("evil-sender", "jane.doe", "private subject", "10.0.0.1")
 
 
 def fake_settings():
-    return app.Settings("h", "5432", "n", "u", "p", b"test-key", "i-test")
+    return app.Settings("h", "5432", "n", "u", "p", b"test-key", "i-test",
+                        app_password="pw-test")
 
 
 @unittest.skipIf(app is None, "web packages not installed")
@@ -63,6 +67,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual((settings.db_host, settings.db_user, settings.db_password),
                          ("h", "u", "db-secret"))
         self.assertEqual(settings.hmac_key, b"hmac-secret")
+        self.assertEqual(settings.app_password, "login-secret")
         self.assertEqual(settings.served_by, "i-test")
 
     def test_secrets_are_not_in_repr(self):
@@ -70,6 +75,7 @@ class SettingsTest(unittest.TestCase):
         text = repr(app.load_settings())
         self.assertNotIn("db-secret", text)
         self.assertNotIn("hmac-secret", text)
+        self.assertNotIn("login-secret", text)
 
     def test_each_required_variable_missing_stops_startup(self):
         for name in LOCAL_ENV:
@@ -79,40 +85,74 @@ class SettingsTest(unittest.TestCase):
                 app.load_settings()
 
     def test_aws_secrets(self):
-        os.environ.update(LOCAL_ENV, DB_SECRET_ARN="arn:x", RECIPIENT_HMAC_KEY_PARAM="/p/key")
+        os.environ.update(LOCAL_ENV, DB_SECRET_ARN="arn:x", RECIPIENT_HMAC_KEY_PARAM="/p/key",
+                          APP_PASSWORD_PARAM="/p/pw")
         client = mock.Mock()
         client.get_secret_value.return_value = {
             "SecretString": json.dumps({"username": "aws-user", "password": "aws-pass"})}
-        client.get_parameter.return_value = {"Parameter": {"Value": "ssm-key"}}
+        values = {"/p/key": "ssm-key", "/p/pw": "ssm-pw"}
+        client.get_parameter.side_effect = lambda Name, WithDecryption: {
+            "Parameter": {"Value": values[Name]}}
         with mock.patch.object(app, "aws_client", return_value=client):
             settings = app.load_settings()
         self.assertEqual((settings.db_user, settings.db_password), ("aws-user", "aws-pass"))
         self.assertEqual(settings.hmac_key, b"ssm-key")
+        self.assertEqual(settings.app_password, "ssm-pw")
         client.get_secret_value.assert_called_once_with(SecretId="arn:x")
-        client.get_parameter.assert_called_once_with(Name="/p/key", WithDecryption=True)
+        client.get_parameter.assert_any_call(Name="/p/key", WithDecryption=True)
+        client.get_parameter.assert_any_call(Name="/p/pw", WithDecryption=True)
 
     def test_aws_failure_has_no_fallback_and_hides_the_cause(self):
-        os.environ.update(LOCAL_ENV, DB_SECRET_ARN="arn:x", RECIPIENT_HMAC_KEY_PARAM="/p/key")
+        os.environ.update(LOCAL_ENV, DB_SECRET_ARN="arn:x", RECIPIENT_HMAC_KEY_PARAM="/p/key",
+                          APP_PASSWORD_PARAM="/p/pw")
         client = mock.Mock()
         client.get_secret_value.side_effect = ValueError("leak-sentinel")
         client.get_parameter.side_effect = ValueError("leak-sentinel")
         with mock.patch.object(app, "aws_client", return_value=client):
-            for load in (app.load_db_credentials, app.load_hmac_key):
+            for load in (app.load_db_credentials, app.load_hmac_key, app.load_app_password):
                 with self.assertRaises(RuntimeError) as caught:
                     load()
                 self.assertNotIn("leak-sentinel", str(caught.exception))
                 self.assertTrue(caught.exception.__suppress_context__)
 
     def test_empty_aws_values_are_rejected(self):
-        os.environ.update(DB_SECRET_ARN="arn:x", RECIPIENT_HMAC_KEY_PARAM="/p/key")
+        os.environ.update(DB_SECRET_ARN="arn:x", RECIPIENT_HMAC_KEY_PARAM="/p/key",
+                          APP_PASSWORD_PARAM="/p/pw")
         client = mock.Mock()
         client.get_secret_value.return_value = {
             "SecretString": json.dumps({"username": "a", "password": ""})}
         client.get_parameter.return_value = {"Parameter": {"Value": ""}}
         with mock.patch.object(app, "aws_client", return_value=client):
-            for load in (app.load_db_credentials, app.load_hmac_key):
+            for load in (app.load_db_credentials, app.load_hmac_key, app.load_app_password):
                 with self.assertRaises(RuntimeError):
                     load()
+
+
+def basic(user, password):
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+@unittest.skipIf(app is None, "web packages not installed")
+class LoginCheckTest(unittest.TestCase):
+    def test_the_right_login_is_accepted(self):
+        self.assertTrue(app.check_login(basic("admin", "pw"), "pw"))
+        self.assertTrue(app.check_login(basic("admin", "pw").replace("Basic", "basic"), "pw"))
+
+    def test_anything_else_is_refused(self):
+        cases = [
+            (None, "pw"),
+            (basic("admin", "nope"), "pw"),
+            (basic("root", "pw"), "pw"),
+            (basic("admin", ""), "pw"),
+            (basic("admin", ""), ""),
+            ("Basic !!!", "pw"),
+            ("Bearer pw", "pw"),
+            ("Basic " + base64.b64encode(b"no-colon").decode(), "pw"),
+            ("Basic " + base64.b64encode(b"\xff\xfe:\xff").decode(), "pw"),
+        ]
+        for header, password in cases:
+            with self.subTest(header=header, password=password):
+                self.assertFalse(app.check_login(header, password))
 
 
 @unittest.skipIf(app is None, "web packages not installed")
@@ -244,8 +284,13 @@ class LogCapture(logging.Handler):
     def __init__(self):
         super().__init__()
         self.lines = []
+        self.seen = []
 
     def emit(self, record):
+        # The handler sits on two loggers, so one record can arrive twice.
+        if any(record is earlier for earlier in self.seen):
+            return
+        self.seen.append(record)
         self.lines.append(self.format(record))
 
 
@@ -303,11 +348,15 @@ class HttpTest(unittest.TestCase):
         self.saved.append(result)
         return replace(result, scan=replace(result.scan, id=41))
 
-    def request(self, method, path, body=None, headers=None):
+    def request(self, method, path, body=None, headers=None, auth=("admin", "pw-test")):
+        headers = dict(headers or {})
+        if auth is not None:
+            headers["Authorization"] = basic(*auth)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         self.addCleanup(conn.close)
-        conn.request(method, path, body=body, headers=headers or {})
+        conn.request(method, path, body=body, headers=headers)
         response = conn.getresponse()
+        self.response_headers = response.headers
         return response.status, response.read()
 
     def upload(self, data, chunked=False):
@@ -324,6 +373,50 @@ class HttpTest(unittest.TestCase):
         text = "\n".join(self.logs.lines).lower()
         for word in PRIVATE_WORDS:
             self.assertNotIn(word, text)
+
+    def test_health_needs_no_login(self):
+        self.assertEqual(self.request("GET", "/health", auth=None), (200, b'{"status":"ok"}'))
+
+    def test_every_other_path_needs_login(self):
+        for method, path in (("GET", "/"), ("GET", "/nope"), ("GET", "/docs"),
+                             ("POST", "/analyze")):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(method, path, auth=None)[0], 401)
+                self.assertEqual(self.response_headers["WWW-Authenticate"],
+                                 'Basic realm="Phishing Detector", charset="UTF-8"')
+
+    def test_wrong_login_is_refused_and_logged_without_details(self):
+        sent = [("admin", "wrong-guess-sentinel"), ("root-sentinel", "pw-test")]
+        for auth in sent:
+            self.assertEqual(self.request("GET", "/", auth=auth)[0], 401)
+        text = "\n".join(self.logs.lines)
+        self.assertEqual(sum("login failed" in line for line in self.logs.lines), 2)
+        for secret in ("wrong-guess-sentinel", "root-sentinel", "pw-test",
+                       *(basic(*auth).split()[1] for auth in sent)):
+            self.assertNotIn(secret, text)
+
+    def test_no_login_is_not_logged(self):
+        self.request("GET", "/", auth=None)
+        self.assertFalse(any("login failed" in line for line in self.logs.lines))
+
+    def test_unauthenticated_upload_is_refused_before_reading(self):
+        status, _ = self.request("POST", "/analyze", b"a&" * 1000,
+                                 {"Content-Type": "application/x-www-form-urlencoded"}, auth=None)
+        self.assertEqual(status, 401)  # not 415
+        head = (b'--B\r\nContent-Disposition: form-data; name="file"; filename="a.eml"\r\n'
+                b"Content-Type: text/plain\r\n\r\n")
+        body = head + b"a " * (app.MAX_BODY_BYTES // 2 + 1000) + b"\r\n--B--\r\n"
+        status, _ = self.request("POST", "/analyze", body,
+                                 {"Content-Type": "multipart/form-data; boundary=B"}, auth=None)
+        self.assertEqual(status, 401)  # not 413
+        self.assertEqual(self.saved, [])
+
+    def test_every_response_says_no_store(self):
+        for path, auth in (("/health", None), ("/", ("admin", "pw-test")), ("/", None),
+                           ("/nope", ("admin", "pw-test"))):
+            with self.subTest(path=path, auth=auth):
+                self.request("GET", path, auth=auth)
+                self.assertEqual(self.response_headers["Cache-Control"], "no-store")
 
     def test_health_and_page(self):
         self.assertEqual(self.request("GET", "/health"), (200, b'{"status":"ok"}'))
