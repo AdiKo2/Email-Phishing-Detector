@@ -1,6 +1,6 @@
-output "alb_url" {
-  description = "Open this once the instances are healthy (2-4 minutes after apply)."
-  value       = "http://${aws_lb.app.dns_name}"
+output "site_url" {
+  description = "The site. Log in as admin with the password from: terraform -chdir=../foundation output -raw app_password. The first load can take a few minutes after apply (CloudFront deploying, instances booting)."
+  value       = "https://${aws_cloudfront_distribution.app.domain_name}"
 }
 
 output "dashboard_url" {

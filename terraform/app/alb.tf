@@ -1,4 +1,6 @@
-# Internet-facing load balancer in both public subnets: HTTP 80 -> app 8000.
+# Load balancer in both public subnets: HTTP 80 -> app 8000. It is reachable
+# only from CloudFront (security group) and answers 403 unless the request
+# carries CloudFront's secret X-Origin-Verify header (see cdn.tf).
 # HTTP only, because there is no domain for a certificate.
 
 resource "aws_lb" "app" {
@@ -41,8 +43,32 @@ resource "aws_lb_listener" "http" {
   port              = 80
   protocol          = "HTTP"
 
+  # Anything without the secret header (including the health check's own
+  # probes, which go to the targets directly) is refused.
   default_action {
+    type = "fixed-response"
+
+    fixed_response {
+      content_type = "text/plain"
+      message_body = "Forbidden"
+      status_code  = "403"
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "from_cloudfront" {
+  listener_arn = aws_lb_listener.http.arn
+  priority     = 1
+
+  action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.app.arn
+  }
+
+  condition {
+    http_header {
+      http_header_name = "X-Origin-Verify"
+      values           = [random_password.origin_secret.result]
+    }
   }
 }

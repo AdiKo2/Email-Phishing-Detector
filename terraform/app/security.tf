@@ -1,5 +1,5 @@
 # Who may talk to whom:
-#   allowed IPs --80--> alb-sg --8000--> app-sg --5432--> db-sg
+#   CloudFront --80--> alb-sg --8000--> app-sg --5432--> db-sg
 #                                               \--6379--> cache-sg
 # No SSH anywhere: shells go through SSM Session Manager.
 #
@@ -8,7 +8,7 @@
 
 resource "aws_security_group" "alb" {
   name        = "${local.name}-alb-sg"
-  description = "Load balancer: HTTP from the internet"
+  description = "Load balancer: HTTP from CloudFront only"
   vpc_id      = local.foundation.vpc_id
 
   tags = { Name = "${local.name}-alb-sg" }
@@ -24,13 +24,16 @@ resource "aws_security_group" "app" {
 
 # --- Load balancer -----------------------------------------------------------
 
-# The app has no login: only the addresses in allowed_cidrs reach the site.
-resource "aws_vpc_security_group_ingress_rule" "alb_http" {
-  for_each = toset(var.allowed_cidrs)
+data "aws_ec2_managed_prefix_list" "cloudfront" {
+  name = "com.amazonaws.global.cloudfront.origin-facing"
+}
 
+# Only CloudFront's servers reach the load balancer. One rule: the prefix list
+# counts as about 55 against the security group rule quota of 60.
+resource "aws_vpc_security_group_ingress_rule" "alb_http" {
   security_group_id = aws_security_group.alb.id
-  description       = "HTTP from an allowed address"
-  cidr_ipv4         = each.value
+  description       = "HTTP from CloudFront"
+  prefix_list_id    = data.aws_ec2_managed_prefix_list.cloudfront.id
   ip_protocol       = "tcp"
   from_port         = 80
   to_port           = 80

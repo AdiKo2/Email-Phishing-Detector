@@ -26,7 +26,7 @@ resource "aws_iam_role_policy_attachment" "ssm" {
 
 # Everything else, each statement limited to the one thing it is for.
 #
-# No kms:Decrypt: the secret and the parameter are encrypted with the AWS
+# No kms:Decrypt: the secret and the parameters are encrypted with the AWS
 # managed keys (aws/secretsmanager, aws/ssm). Their key policies already allow
 # principals in this account to decrypt through those services. A customer
 # managed key would need an explicit kms:Decrypt here.
@@ -50,12 +50,18 @@ resource "aws_iam_role_policy" "app" {
         Resource = local.foundation.hmac_parameter_arn
       },
       {
+        Sid      = "ReadAppPassword"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = local.foundation.app_password_parameter_arn
+      },
+      {
         # AmazonSSMManagedInstanceCore allows reading every parameter in the
         # account. Session Manager does not need that, so take it back.
         Sid         = "DenyOtherParameters"
         Effect      = "Deny"
         Action      = ["ssm:GetParameter", "ssm:GetParameters"]
-        NotResource = local.foundation.hmac_parameter_arn
+        NotResource = [local.foundation.hmac_parameter_arn, local.foundation.app_password_parameter_arn]
       },
       {
         Sid      = "DownloadAppCode"

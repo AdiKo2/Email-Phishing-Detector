@@ -48,15 +48,12 @@ terraform -chdir=terraform/foundation apply
 An existing foundation must be applied again (to create the cache and its outputs)
 before the next `app` apply, otherwise the app plan fails with "Unsupported attribute".
 
-Then the app (about 3-5 minutes, mostly the load balancer). First say who may
-open the site: copy `terraform/app/terraform.tfvars.example` to
-`terraform/app/terraform.tfvars` and put your IP in `allowed_cidrs`. Nobody
-else can connect. If your IP changes (another network), update it and apply again.
+Apply the foundation again before the app if it was created earlier: it now
+also creates the login password and its outputs.
 
-```bash
-curl https://checkip.amazonaws.com
-```
-
+Then the app (about 15-20 minutes: CloudFront adds roughly 5-15 minutes to
+apply and to destroy). The site is open to anyone with the password, so there
+is nothing to configure. The load balancer answers only CloudFront.
 
 ```bash
 terraform -chdir=terraform/app init
@@ -84,10 +81,15 @@ For 2-4 minutes after `apply` finishes, the URL answers **502 or 503** and the
 unhealthy-hosts alarm may fire once. Then:
 
 ```bash
-curl "$(terraform -chdir=terraform/app output -raw alb_url)/health"
+curl "$(terraform -chdir=terraform/app output -raw site_url)/health"
 ```
 
-`{"status":"ok"}` means it is up. Open the same URL without `/health` in a browser.
+`{"status":"ok"}` means it is up. Open `site_url` in a browser and log in as
+`admin` with the password from:
+
+```bash
+terraform -chdir=terraform/foundation output -raw app_password
+```
 
 ### Deploying a code change
 

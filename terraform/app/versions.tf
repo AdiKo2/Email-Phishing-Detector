@@ -1,4 +1,4 @@
-# The app stack: load balancer, instances and monitoring.
+# The app stack: CloudFront, load balancer, instances and monitoring.
 # Created live in the demo and destroyed after each session.
 
 terraform {
@@ -12,6 +12,10 @@ terraform {
     archive = {
       source  = "hashicorp/archive"
       version = "~> 2.7"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.7"
     }
   }
 

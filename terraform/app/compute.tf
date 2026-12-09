@@ -48,16 +48,17 @@ resource "aws_launch_template" "app" {
   }
 
   user_data = base64encode(templatefile("${path.module}/user_data.sh.tftpl", {
-    region               = local.region
-    bucket               = aws_s3_bucket.app.id
-    zip_key              = aws_s3_object.app.key # contains the code's hash
-    db_host              = local.foundation.db_host
-    db_port              = local.foundation.db_port
-    db_name              = local.foundation.db_name
-    db_secret_arn        = local.foundation.db_secret_arn
-    hmac_parameter_name  = local.foundation.hmac_parameter_name
-    cache_url            = local.foundation.cache_url
-    cloudwatch_agent_cfg = local.cloudwatch_agent_config
+    region                      = local.region
+    bucket                      = aws_s3_bucket.app.id
+    zip_key                     = aws_s3_object.app.key # contains the code's hash
+    db_host                     = local.foundation.db_host
+    db_port                     = local.foundation.db_port
+    db_name                     = local.foundation.db_name
+    db_secret_arn               = local.foundation.db_secret_arn
+    hmac_parameter_name         = local.foundation.hmac_parameter_name
+    app_password_parameter_name = local.foundation.app_password_parameter_name
+    cache_url                   = local.foundation.cache_url
+    cloudwatch_agent_cfg        = local.cloudwatch_agent_config
   }))
 
   # default_tags do not reach what the ASG launches, so tag it here.

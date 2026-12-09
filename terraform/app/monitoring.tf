@@ -247,6 +247,17 @@ locals {
         concat(["AWS/ElastiCache", "CurrConnections"], local.cache_dimension),
       ]
     },
+    {
+      # CloudFront publishes its metrics in us-east-1, whatever the stack region.
+      title  = "CloudFront (requests and error rates)"
+      region = "us-east-1"
+      stat   = "Average"
+      metrics = [
+        ["AWS/CloudFront", "Requests", "DistributionId", aws_cloudfront_distribution.app.id, "Region", "Global", { stat = "Sum" }],
+        ["AWS/CloudFront", "4xxErrorRate", "DistributionId", aws_cloudfront_distribution.app.id, "Region", "Global"],
+        ["AWS/CloudFront", "5xxErrorRate", "DistributionId", aws_cloudfront_distribution.app.id, "Region", "Global"],
+      ]
+    },
   ]
 }
 
@@ -269,7 +280,7 @@ resource "aws_cloudwatch_dashboard" "app" {
         height = 6
         properties = {
           title   = widget.title
-          region  = local.region
+          region  = lookup(widget, "region", local.region)
           view    = "timeSeries"
           period  = 60
           stat    = widget.stat
