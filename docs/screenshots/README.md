@@ -11,5 +11,4 @@
 | `logs.png` | CloudWatch Logs for `/phishing-detector/app` (scan ids only) |
 | `terraform-apply.png` | The end of `terraform apply` with its outputs |
 
-Before committing a screenshot, check that it shows **no** password, account ID, email address or live
-CloudFront/ALB hostname. Blur or crop them.
+
